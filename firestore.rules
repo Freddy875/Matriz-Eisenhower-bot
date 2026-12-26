@@ -1,0 +1,199 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidQuadrant(val) {
+      return val is string && val in ['q1', 'q2', 'q3', 'q4'];
+    }
+
+    function isValidTaskSource(val) {
+      return val is string && val in ['app', 'telegram', 'manual'];
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+          'userId', 'title', 'quadrant', 'date', 'completed', 'source', 'batchId', 'msTaskId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'title', 'quadrant', 'date', 'completed', 'source', 'batchId', 'msTaskId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isValidQuadrant(data.quadrant)
+        && isValidDateString(data.date)
+        && data.completed is bool
+        && isValidTaskSource(data.source)
+        && data.batchId is string && data.batchId.size() <= 128
+        && data.msTaskId is string && data.msTaskId.size() <= 256
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserUpdate(data) {
+      return data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && data.uid == request.auth.uid;
+    }
+
+    function isValidNotificationReadUpdate(data) {
+      return data.userId is string
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() <= 160
+        && data.body is string && data.body.size() <= 600
+        && data.read is bool
+        && data.read == true
+        && data.createdAt is timestamp;
+    }
+
+    // --- Connection test sentinel ---
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // --- Users: profile + server-controlled plan & token balances ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserUpdate(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().plan == existing().plan
+        && incoming().isAdmin == existing().isAdmin
+        && incoming().dailyUsed == existing().dailyUsed
+        && incoming().weeklyUsed == existing().weeklyUsed
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // --- Tasks: Eisenhower Matrix activities ---
+    match /tasks/{taskId} {
+      allow get: if isSignedIn() && isValidId(taskId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().source == existing().source
+        && incoming().batchId == existing().batchId
+        && incoming().msTaskId == existing().msTaskId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'quadrant', 'date', 'completed', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(taskId) && existing().userId == request.auth.uid;
+    }
+
+    // --- Chat Messages: read-only from client, written exclusively by server ---
+    match /messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    // --- Feedback: owner sees own, admin sees all; written by server ---
+    match /feedback/{feedbackId} {
+      allow get: if isSignedIn() && isValidId(feedbackId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // --- Payments: proof visible ONLY to owner and admin; all writes server-enforced ---
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // --- App Config (bank transfer details configured by admin) ---
+    match /appConfig/{docId} {
+      allow get: if isSignedIn() && docId == 'bankDetails';
+      allow list, create, update, delete: if false;
+    }
+
+    // --- User Notifications ---
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create, delete: if false;
+      allow update: if isSignedIn()
+        && isValidId(notificationId)
+        && isValidNotificationReadUpdate(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().title == existing().title
+        && incoming().body == existing().body
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+    }
+
+    // --- Admin markers (server-managed) ---
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
+    // --- Strictly server-only collections ---
+    match /telegramLinks/{code} {
+      allow read, write: if false;
+    }
+
+    match /telegramChats/{chatId} {
+      allow read, write: if false;
+    }
+
+    match /telegramUpdates/{updateId} {
+      allow read, write: if false;
+    }
+
+    match /msTokens/{userId} {
+      allow read, write: if false;
+    }
+  }
+}

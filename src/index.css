@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    font-family: Arial, Helvetica, sans-serif;
+  }
+
+  html,
+  body {
+    background-color: #000000;
+    color: #ffffff;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 16px;
+    font-weight: 400;
+    margin: 0;
+    padding: 0;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    font-family: Arial, Helvetica, sans-serif;
+    text-shadow: none;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    font-family: Arial, Helvetica, sans-serif;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: 2px;
+  }
+}
+
+.eisenhower-card {
+  background-color: #141414;
+  border: 2px solid #e5172b;
+  border-radius: 15px;
+  box-shadow: 0 4px 10px rgba(229, 23, 43, 0.35);
+}
+
+.eisenhower-featured {
+  background-color: #141414;
+  border: 2px solid #e5172b;
+  border-radius: 20px;
+  box-shadow: 0 4px 10px rgba(229, 23, 43, 0.35);
+}
+
+.eisenhower-btn {
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 10px;
+  border: 2px solid #e5172b;
+  background-color: #e5172b;
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 400;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  cursor: pointer;
+}
+
+.eisenhower-btn:hover:not(:disabled) {
+  background-color: #9e0f1c;
+  border-color: #9e0f1c;
+}
+
+.eisenhower-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.eisenhower-btn-outline {
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 10px;
+  border: 2px solid #e5172b;
+  background-color: #141414;
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 400;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  cursor: pointer;
+}
+
+.eisenhower-btn-outline:hover:not(:disabled) {
+  background-color: #9e0f1c;
+}
+
+.eisenhower-btn-outline:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.eisenhower-input {
+  min-height: 44px;
+  border-radius: 10px;
+  border: 2px solid #e5172b;
+  background-color: #000000;
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 400;
+  padding: 10px 15px;
+}
+
+.eisenhower-input::placeholder {
+  color: rgba(255, 255, 255, 0.65);
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Matriz Eisenhower",
+  "description": "Clasifica tus actividades por urgencia e importancia con Gemini desde la web o Telegram y expórtalas a Microsoft To Do.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
