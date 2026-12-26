@@ -27,6 +27,7 @@ import {
   type TokenSnapshot,
 } from '../config/tokens';
 import { formatLongSpanishDate, formatResetTime, getTodayLocalIso, shiftIsoDate } from '../lib/dates';
+import { apiFetch } from '../lib/api';
 
 export interface MatrixTask {
   id: string;
@@ -83,12 +84,21 @@ export function MatrixView({
   const outOfTokens = Boolean(tokens && (tokens.dailyRemaining <= 0 || tokens.weeklyRemaining <= 0));
 
   const handleToggleDone = async (task: MatrixTask) => {
+    const nextCompleted = !task.completed;
     setBusyTaskId(task.id);
     try {
       await updateDoc(doc(db, 'tasks', task.id), {
-        completed: !task.completed,
+        completed: nextCompleted,
         updatedAt: serverTimestamp(),
       });
+      if (msConnected && task.msTaskId) {
+        void apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}/status`, {
+          method: 'POST',
+          body: JSON.stringify({ completed: nextCompleted }),
+        }).catch(() => {
+          // Keep local completion responsive even if Microsoft sync fails temporarily
+        });
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
     } finally {

@@ -38,6 +38,8 @@ import {
   getMsRedirectUri,
   isMicrosoftConfigured,
   renderMsOAuthCallbackHtml,
+  syncCompletedTasksFromMicrosoft,
+  syncSingleTaskCompletionToMicrosoft,
 } from './server/microsoftService.ts';
 import {
   DEFAULT_TELEGRAM_BOT_USERNAME,
@@ -230,11 +232,23 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
       .where('date', '==', targetDate)
       .get();
 
+    const existingTaskById = new Map<
+      string,
+      { ref: FirebaseFirestore.DocumentReference; title: string; completed: boolean; msTaskId: string }
+    >();
     const byQ: Record<QuadrantKey, string[]> = { q1: [], q2: [], q3: [], q4: [] };
     existingSnap.docs.forEach((d) => {
       const data = d.data();
       const q = (data['quadrant'] as QuadrantKey) || 'q4';
-      byQ[q].push(String(data['title'] || ''));
+      const title = String(data['title'] || '');
+      const completed = Boolean(data['completed']);
+      existingTaskById.set(d.id, {
+        ref: d.ref,
+        title,
+        completed,
+        msTaskId: String(data['msTaskId'] || ''),
+      });
+      byQ[q].push(`[id:${d.id}] ${completed ? '(completada)' : '(pendiente)'} ${title}`);
     });
     const existingSummary = QUADRANT_ORDER.filter((q) => byQ[q].length > 0)
       .map((q) => `${QUADRANT_META[q].title}: ${byQ[q].join('; ')}`)
@@ -248,9 +262,13 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
       existingTasksSummary: existingSummary,
     });
 
-    // 4. Save tasks immediately
+    // 4. Save new tasks and mark any mentioned completed tasks (strictly verified owner)
     const batchId = result.activities.length > 0 ? crypto.randomBytes(10).toString('hex') : '';
-    if (result.activities.length > 0) {
+    const completedTitles: string[] = [];
+    const appliedCompletedIds: string[] = [];
+    const msIdsToSync: string[] = [];
+
+    if (result.activities.length > 0 || result.completedTaskIds.length > 0) {
       const writeBatch = adminDb.batch();
       for (const act of result.activities) {
         const taskRef = adminDb.collection('tasks').doc();
@@ -267,7 +285,26 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
           updatedAt: FieldValue.serverTimestamp(),
         });
       }
+      for (const taskId of result.completedTaskIds) {
+        const match = existingTaskById.get(taskId);
+        if (!match || match.completed) continue;
+        writeBatch.update(match.ref, {
+          completed: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        completedTitles.push(match.title);
+        appliedCompletedIds.push(taskId);
+        if (match.msTaskId) msIdsToSync.push(taskId);
+      }
       await writeBatch.commit();
+    }
+
+    if (msIdsToSync.length > 0) {
+      await Promise.all(
+        msIdsToSync.map((taskId) =>
+          syncSingleTaskCompletionToMicrosoft(uid, taskId, true).catch(() => {}),
+        ),
+      );
     }
 
     // 5. Deduct tokens AFTER Gemini succeeds
@@ -297,7 +334,12 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
     });
 
     const summaryText = formatClassifiedSummaryText(result.activities);
-    const fullBody = summaryText ? `${result.reply}\n\n${summaryText}` : result.reply;
+    const completedSummaryText =
+      completedTitles.length > 0
+        ? `Completadas:\n${completedTitles.map((t) => `- ${t}`).join('\n')}`
+        : '';
+    const extraParts = [completedSummaryText, summaryText].filter(Boolean).join('\n\n');
+    const fullBody = extraParts ? `${result.reply}\n\n${extraParts}` : result.reply;
 
     const assistantMsgRef = await adminDb.collection('messages').add({
       userId: uid,
@@ -308,6 +350,7 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
       tokenFooter: usageLine,
       date: targetDate,
       batchId,
+      completedTaskIds: appliedCompletedIds,
       undone: false,
       originalUserInput: cleanInput.slice(0, 2000),
       feedbackVote: 'none',
@@ -624,6 +667,43 @@ app.post('/api/ms/export', requireFirebaseAuth, async (req: AuthenticatedRequest
     res.json(result);
   } catch (err) {
     handleRouteError(res, err, 'No se pudo exportar a Microsoft To Do.');
+  }
+});
+
+// Sync single task completion status to Microsoft To Do (0 tokens)
+app.post('/api/ms/tasks/:taskId/status', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const taskId = req.params['taskId'];
+    const { completed } = req.body as { completed?: boolean };
+    if (!taskId || typeof completed !== 'boolean') {
+      res.status(400).json({ error: 'Datos de estado inválidos.' });
+      return;
+    }
+    const result = await syncSingleTaskCompletionToMicrosoft(req.user!.uid, taskId, completed);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err, 'No se pudo sincronizar el estado en Microsoft To Do.');
+  }
+});
+
+// Pull completed tasks from Microsoft To Do / Windows Clock into Matrix (0 tokens)
+app.post('/api/ms/sync-completed', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const { date } = req.body as { date?: string };
+    const targetDate =
+      typeof date === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date)
+        ? date
+        : new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'America/Mexico_City',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(new Date());
+
+    const result = await syncCompletedTasksFromMicrosoft(req.user!.uid, targetDate);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err, 'No se pudo revisar el estado en Microsoft To Do.');
   }
 });
 

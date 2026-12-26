@@ -14,6 +14,8 @@ import {
   getAppUrl,
   isMicrosoftConfigured,
   isMicrosoftNotConnectedError,
+  syncCompletedTasksFromMicrosoft,
+  syncSingleTaskCompletionToMicrosoft,
 } from './microsoftService.ts';
 import { getBankDetailsFromSecrets } from './bankService.ts';
 import {
@@ -120,6 +122,7 @@ async function registerBotCommands(): Promise<void> {
   await telegramApi('setMyCommands', {
     commands: [
       { command: 'start', description: 'Iniciar o vincular cuenta con código de 8 dígitos' },
+      { command: 'tareas', description: 'Ver y marcar tus actividades de hoy' },
       { command: 'hoy', description: 'Ver tu matriz de hoy' },
       { command: 'matriz', description: 'Ver tus actividades organizadas' },
       { command: 'premium', description: 'Ver datos para pasar a Plan Premium' },
@@ -396,6 +399,15 @@ const TELEGRAM_QUADRANT_LABEL: Record<QuadrantKey, string> = {
   q4: '⚪ No urgente y no importante',
 };
 
+const TELEGRAM_QUADRANT_COLOR: Record<QuadrantKey, string> = {
+  q1: '🔴',
+  q2: '🟡',
+  q3: '🟠',
+  q4: '⚪',
+};
+
+const TASKS_PER_PAGE = 8;
+
 const TELEGRAM_EMOJI_LEGEND = [
   'Botones en cada respuesta:',
   '👍 Me gusta · 👎 No me gusta · 🔊 Escuchar',
@@ -404,6 +416,165 @@ const TELEGRAM_EMOJI_LEGEND = [
 
 function escapeTelegramHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function truncateTaskButtonTitle(rawTitle: string, maxLen = 36): string {
+  const clean = rawTitle.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function getCreatedAtMillis(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis?: unknown }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (typeof val === 'object' && 'seconds' in val) {
+    return Number((val as { seconds: number }).seconds) * 1000;
+  }
+  return 0;
+}
+
+interface OrderedTaskItem {
+  id: string;
+  title: string;
+  quadrant: QuadrantKey;
+  completed: boolean;
+  msTaskId: string;
+  createdAtMs: number;
+}
+
+async function getOrderedTasksForDate(userId: string, date: string): Promise<OrderedTaskItem[]> {
+  const snap = await adminDb
+    .collection('tasks')
+    .where('userId', '==', userId)
+    .where('date', '==', date)
+    .get();
+
+  const items: OrderedTaskItem[] = snap.docs.map((d) => {
+    const data = d.data();
+    const rawQ = String(data['quadrant'] || 'q4') as QuadrantKey;
+    const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+    return {
+      id: d.id,
+      title: String(data['title'] || ''),
+      quadrant,
+      completed: Boolean(data['completed']),
+      msTaskId: String(data['msTaskId'] || ''),
+      createdAtMs: getCreatedAtMillis(data['createdAt']),
+    };
+  });
+
+  items.sort((a, b) => {
+    const qDiff = QUADRANT_ORDER.indexOf(a.quadrant) - QUADRANT_ORDER.indexOf(b.quadrant);
+    if (qDiff !== 0) return qDiff;
+    return a.createdAtMs - b.createdAtMs;
+  });
+
+  return items;
+}
+
+async function buildTasksChecklistView(
+  userId: string,
+  date: string,
+  requestedPage: number,
+): Promise<{ text: string; reply_markup: { inline_keyboard: TelegramInlineButton[][] } }> {
+  const tasks = await getOrderedTasksForDate(userId, date);
+  const total = tasks.length;
+
+  if (total === 0) {
+    return {
+      text: '📭 Aún no tienes actividades. Escríbelas o mándame un audio',
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '🔄 Actualizar', callback_data: 'tl:rf:0' },
+            { text: '✖️ Cerrar', callback_data: 'tl:close' },
+          ],
+        ],
+      },
+    };
+  }
+
+  const completedCount = tasks.filter((t) => t.completed).length;
+  const totalPages = Math.max(1, Math.ceil(total / TASKS_PER_PAGE));
+  const safePage = Math.max(0, Math.min(Number.isFinite(requestedPage) ? requestedPage : 0, totalPages - 1));
+  const startIdx = safePage * TASKS_PER_PAGE;
+  const pageTasks = tasks.slice(startIdx, startIdx + TASKS_PER_PAGE);
+
+  const lines: string[] = [`📅 Hoy: ${completedCount} de ${total} completadas`];
+  if (completedCount === total) {
+    lines.push('🎉 ¡Terminaste tus actividades de hoy!');
+  }
+  if (totalPages > 1) {
+    lines.push(`Página ${safePage + 1} de ${totalPages}`);
+  }
+
+  const rows: TelegramInlineButton[][] = pageTasks.map((task) => [
+    {
+      text: `${task.completed ? '✅' : '⬜'} ${TELEGRAM_QUADRANT_COLOR[task.quadrant]} ${truncateTaskButtonTitle(task.title)}`,
+      callback_data: `tl:tg:${safePage}:${task.id}`,
+    },
+  ]);
+
+  if (totalPages > 1) {
+    const navRow: TelegramInlineButton[] = [];
+    if (safePage > 0) {
+      navRow.push({ text: '⬅️', callback_data: `tl:pg:${safePage - 1}` });
+    }
+    navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: 'tl:noop' });
+    if (safePage < totalPages - 1) {
+      navRow.push({ text: '➡️', callback_data: `tl:pg:${safePage + 1}` });
+    }
+    rows.push(navRow);
+  }
+
+  rows.push([
+    { text: '🔄 Actualizar', callback_data: `tl:rf:${safePage}` },
+    { text: '✖️ Cerrar', callback_data: 'tl:close' },
+  ]);
+
+  return {
+    text: lines.join('\n'),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+async function sendTasksChecklistMessage(
+  chatId: number | string,
+  userId: string,
+  date: string,
+): Promise<void> {
+  await syncCompletedTasksFromMicrosoft(userId, date).catch(() => {});
+  const view = await buildTasksChecklistView(userId, date, 0);
+  await telegramApi('sendMessage', {
+    chat_id: chatId,
+    text: view.text,
+    reply_markup: view.reply_markup,
+  });
+}
+
+async function editTasksChecklistMessage(
+  chatId: number | string,
+  messageId: number,
+  userId: string,
+  date: string,
+  page: number,
+): Promise<void> {
+  const view = await buildTasksChecklistView(userId, date, page);
+  try {
+    await telegramApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: view.text,
+      reply_markup: view.reply_markup,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!msg.toLowerCase().includes('message is not modified')) {
+      throw err;
+    }
+  }
 }
 
 function buildShortTelegramLead(reply: string, hasTasks: boolean): string {
@@ -455,6 +626,8 @@ function buildAssistantInlineKeyboard(params: {
   if (hasTasks) {
     rows.push([{ text: 'Enviar a Microsoft To Do', callback_data: `ms:export:${date}` }]);
   }
+
+  rows.push([{ text: '✅ Mis tareas', callback_data: 'tl:open' }]);
 
   if (snapshot.plan === 'free' && !snapshot.isAdmin) {
     rows.push([{ text: '⭐ Pasar a Premium', callback_data: 'prem:info' }]);
@@ -520,6 +693,50 @@ async function getTodayTasksSummary(userId: string, date: string): Promise<strin
   return QUADRANT_ORDER.filter((q) => byQ[q].length > 0)
     .map((q) => `${TELEGRAM_QUADRANT_LABEL[q]}\n${byQ[q].join('\n')}`)
     .join('\n\n');
+}
+
+async function getTodayTasksContextWithIds(userId: string, date: string): Promise<{
+  summary: string;
+  taskById: Map<
+    string,
+    { ref: FirebaseFirestore.DocumentReference; title: string; completed: boolean; msTaskId: string }
+  >;
+}> {
+  const snap = await adminDb
+    .collection('tasks')
+    .where('userId', '==', userId)
+    .where('date', '==', date)
+    .get();
+
+  const taskById = new Map<
+    string,
+    { ref: FirebaseFirestore.DocumentReference; title: string; completed: boolean; msTaskId: string }
+  >();
+
+  if (snap.empty) {
+    return { summary: 'Sin actividades registradas hoy.', taskById };
+  }
+
+  const byQ: Record<QuadrantKey, string[]> = { q1: [], q2: [], q3: [], q4: [] };
+  snap.docs.forEach((d) => {
+    const data = d.data();
+    const q = (data['quadrant'] as QuadrantKey) || 'q4';
+    const title = String(data['title'] || '');
+    const completed = Boolean(data['completed']);
+    taskById.set(d.id, {
+      ref: d.ref,
+      title,
+      completed,
+      msTaskId: String(data['msTaskId'] || ''),
+    });
+    byQ[q].push(`[id:${d.id}] ${completed ? '(completada)' : '(pendiente)'} ${title}`);
+  });
+
+  const summary = QUADRANT_ORDER.filter((q) => byQ[q].length > 0)
+    .map((q) => `${TELEGRAM_QUADRANT_LABEL[q]}\n${byQ[q].join('\n')}`)
+    .join('\n\n');
+
+  return { summary, taskById };
 }
 
 async function maybeSendAppInvite(chatId: number | string, chatRef: FirebaseFirestore.DocumentReference) {
@@ -708,9 +925,12 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     if (isLinked) {
       await telegramApi('sendMessage', {
         chat_id: chatId,
-        text: '👋 Tu cuenta ya está conectada.\nMándame tus actividades por texto, voz o foto, o usa /hoy, /premium o /ayuda.',
+        text: '👋 Tu cuenta ya está conectada.\nMándame tus actividades por texto, voz o foto, o usa /tareas, /hoy, /premium o /ayuda.',
         reply_markup: {
-          inline_keyboard: [[{ text: 'Abrir Matriz Eisenhower', url: getAppUrl() }]],
+          inline_keyboard: [
+            [{ text: '✅ Mis tareas', callback_data: 'tl:open' }],
+            [{ text: 'Abrir Matriz Eisenhower', url: getAppUrl() }],
+          ],
         },
       });
       return;
@@ -758,6 +978,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
         TELEGRAM_EMOJI_LEGEND,
         '',
         'Comandos:',
+        '/tareas — Ver y marcar tus actividades de hoy',
         '/hoy — Ver tu matriz de hoy',
         '/premium — Ver datos para Plan Premium',
         '/ayuda — Mostrar esta guía',
@@ -766,13 +987,19 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     return;
   }
 
-  // 4. Handle /premium (available to all linked users including admin to test)
+  // 4. Handle /tareas (interactive checklist, 0 tokens)
+  if (/^\/tareas(?:@\w+)?$/i.test(text)) {
+    await sendTasksChecklistMessage(chatId, userId, today);
+    return;
+  }
+
+  // 5. Handle /premium (available to all linked users including admin to test)
   if (/^\/premium(?:@\w+)?$/i.test(text)) {
     await sendPremiumInfoTelegram(chatId);
     return;
   }
 
-  // 5. Handle /matriz or /hoy
+  // 6. Handle /matriz or /hoy
   if (/^\/(matriz|hoy)(?:@\w+)?$/i.test(text)) {
     const summary = await getTodayTasksSummary(userId, today);
     await telegramApi('sendMessage', {
@@ -780,6 +1007,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
       text: `📅 Matriz de hoy (${today})\n\n${summary}`,
       reply_markup: {
         inline_keyboard: [
+          [{ text: '✅ Mis tareas', callback_data: 'tl:open' }],
           [{ text: 'Enviar a Microsoft To Do', callback_data: `ms:export:${today}` }],
           [{ text: 'Abrir Matriz Eisenhower', url: getAppUrl() }],
         ],
@@ -927,7 +1155,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
 
   // 8. Call Gemini (never charge if Gemini fails!)
   try {
-    const existingSummary = await getTodayTasksSummary(userId, today);
+    const { summary: existingSummary, taskById } = await getTodayTasksContextWithIds(userId, today);
     const result = await classifyActivities({
       text: userText,
       audioBase64,
@@ -937,9 +1165,13 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
       existingTasksSummary: existingSummary,
     });
 
-    // Save tasks immediately
+    // Save new tasks and mark any mentioned completed tasks immediately
     const batchId = result.activities.length > 0 ? crypto.randomBytes(10).toString('hex') : '';
-    if (result.activities.length > 0) {
+    const completedTitles: string[] = [];
+    const appliedCompletedIds: string[] = [];
+    const msIdsToSync: string[] = [];
+
+    if (result.activities.length > 0 || result.completedTaskIds.length > 0) {
       const writeBatch = adminDb.batch();
       for (const act of result.activities) {
         const taskRef = adminDb.collection('tasks').doc();
@@ -956,7 +1188,26 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
           updatedAt: FieldValue.serverTimestamp(),
         });
       }
+      for (const taskId of result.completedTaskIds) {
+        const match = taskById.get(taskId);
+        if (!match || match.completed) continue;
+        writeBatch.update(match.ref, {
+          completed: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        completedTitles.push(match.title);
+        appliedCompletedIds.push(taskId);
+        if (match.msTaskId) msIdsToSync.push(taskId);
+      }
       await writeBatch.commit();
+    }
+
+    if (msIdsToSync.length > 0) {
+      await Promise.all(
+        msIdsToSync.map((taskId) =>
+          syncSingleTaskCompletionToMicrosoft(userId, taskId, true).catch(() => {}),
+        ),
+      );
     }
 
     // Deduct tokens AFTER Gemini succeeds
@@ -982,11 +1233,22 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     });
 
     const plainSummary = formatClassifiedSummaryText(result.activities);
-    const appBody = plainSummary ? `${result.reply}\n\n${plainSummary}` : result.reply;
+    const plainCompleted =
+      completedTitles.length > 0
+        ? `Completadas:\n${completedTitles.map((t) => `- ${t}`).join('\n')}`
+        : '';
+    const appExtra = [plainCompleted, plainSummary].filter(Boolean).join('\n\n');
+    const appBody = appExtra ? `${result.reply}\n\n${appExtra}` : result.reply;
 
-    const tgLead = buildShortTelegramLead(result.reply, result.activities.length > 0);
+    const hasAnyAction = result.activities.length > 0 || completedTitles.length > 0;
+    const tgLead = buildShortTelegramLead(result.reply, hasAnyAction);
+    const tgCompleted =
+      completedTitles.length > 0
+        ? `✅ Completadas\n${completedTitles.map((t) => `• ${t}`).join('\n')}`
+        : '';
     const tgSummary = formatTelegramClassifiedSummary(result.activities);
-    const tgBody = tgSummary ? `${tgLead}\n\n${tgSummary}` : tgLead;
+    const tgExtra = [tgCompleted, tgSummary].filter(Boolean).join('\n\n');
+    const tgBody = tgExtra ? `${tgLead}\n\n${tgExtra}` : tgLead;
 
     const assistantMsgRef = await adminDb.collection('messages').add({
       userId,
@@ -998,6 +1260,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
       tokenFooter: usageLine,
       date: today,
       batchId,
+      completedTaskIds: appliedCompletedIds,
       undone: false,
       originalUserInput: cleanOriginalInput.slice(0, 2000),
       feedbackVote: 'none',
@@ -1030,13 +1293,24 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
 async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_query']>): Promise<void> {
   const data = cb.data || '';
   const chatId = cb.message?.chat.id;
+  const messageId = cb.message?.message_id;
   if (!chatId) return;
 
-  await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+  const isChecklistCallback = data.startsWith('tl:');
+  if (!isChecklistCallback) {
+    await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+  }
 
   const chatRef = adminDb.collection('telegramChats').doc(String(chatId));
   const chatSnap = await chatRef.get();
   if (!chatSnap.exists || !chatSnap.data()?.['userId']) {
+    if (isChecklistCallback) {
+      await telegramApi('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: 'Primero conecta tu cuenta desde la app.',
+        show_alert: true,
+      }).catch(() => {});
+    }
     await telegramApi('sendMessage', {
       chat_id: chatId,
       text: 'Primero conecta tu cuenta desde la aplicación web.',
@@ -1044,6 +1318,130 @@ async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_quer
     return;
   }
   const userId = String(chatSnap.data()!['userId']);
+
+  // Interactive tasks checklist callbacks (0 Gemini, 0 tokens)
+  if (isChecklistCallback) {
+    const today = getTodayMexicoDate();
+
+    if (data === 'tl:noop') {
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+
+    if (data === 'tl:open') {
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      await sendTasksChecklistMessage(chatId, userId, today);
+      return;
+    }
+
+    if (data === 'tl:close') {
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      if (messageId) {
+        try {
+          await telegramApi('deleteMessage', { chat_id: chatId, message_id: messageId });
+        } catch {
+          await telegramApi('editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '✅ Lista cerrada.',
+            reply_markup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (data.startsWith('tl:pg:')) {
+      const targetPage = Number.parseInt(data.slice('tl:pg:'.length), 10) || 0;
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      if (messageId) {
+        await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
+      }
+      return;
+    }
+
+    if (data.startsWith('tl:rf:')) {
+      const targetPage = Number.parseInt(data.slice('tl:rf:'.length), 10) || 0;
+      await syncCompletedTasksFromMicrosoft(userId, today).catch(() => {});
+      if (messageId) {
+        await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
+      }
+      await telegramApi('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: '🔄 Lista actualizada',
+      }).catch(() => {});
+      return;
+    }
+
+    if (data.startsWith('tl:tg:')) {
+      const rest = data.slice('tl:tg:'.length);
+      const sepIdx = rest.indexOf(':');
+      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
+      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
+
+      if (!taskId) {
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe. Actualizando la lista...',
+          show_alert: true,
+        }).catch(() => {});
+        if (messageId) {
+          await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
+        }
+        return;
+      }
+
+      const taskRef = adminDb.collection('tasks').doc(taskId);
+      const taskSnap = await taskRef.get();
+
+      if (!taskSnap.exists) {
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe. Actualizando la lista...',
+          show_alert: true,
+        }).catch(() => {});
+        if (messageId) {
+          await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
+        }
+        return;
+      }
+
+      const taskData = taskSnap.data() || {};
+      if (String(taskData['userId'] || '') !== userId) {
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Solo puedes modificar tus propias actividades.',
+          show_alert: true,
+        }).catch(() => {});
+        return;
+      }
+
+      const nextCompleted = !Boolean(taskData['completed']);
+      await taskRef.update({
+        completed: nextCompleted,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      if (messageId) {
+        await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
+      }
+
+      await telegramApi('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: nextCompleted ? '✅ Completada' : '⬜ Pendiente',
+      }).catch(() => {});
+
+      if (String(taskData['msTaskId'] || '')) {
+        await syncSingleTaskCompletionToMicrosoft(userId, taskId, nextCompleted).catch((err) => {
+          console.error('Telegram toggle -> MS To Do sync error:', err);
+        });
+      }
+      return;
+    }
+
+    await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+    return;
+  }
 
   // Premium transfer info
   if (data === 'prem:info') {
@@ -1301,10 +1699,12 @@ async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_quer
       const result = await exportTasksToMicrosoftToDo(userId, targetDate);
       const msgText =
         result.totalPending === 0
-          ? '📭 No tienes actividades pendientes para exportar hoy.'
-          : result.exportedCount === 0
-            ? `✅ Tus ${result.skippedCount} actividades pendientes ya estaban en "${result.listName}".`
-            : `✅ Se enviaron ${result.exportedCount} actividades a "${result.listName}" en Microsoft To Do${result.skippedCount > 0 ? ` (${result.skippedCount} ya existían)` : ''}.`;
+          ? '📭 No tienes actividades para enviar hoy.'
+          : result.exportedCount === 0 && result.updatedCount > 0
+            ? `✅ Se actualizaron ${result.updatedCount} actividades en "${result.listName}" en Microsoft To Do.`
+            : result.updatedCount > 0
+              ? `✅ Se enviaron ${result.exportedCount} actividades nuevas y se actualizaron ${result.updatedCount} en "${result.listName}" en Microsoft To Do.`
+              : `✅ Se enviaron ${result.exportedCount} actividades a "${result.listName}" en Microsoft To Do.`;
       await telegramApi('sendMessage', {
         chat_id: chatId,
         text: msgText,
@@ -1397,21 +1797,60 @@ export async function undoMessageBatchServer(userId: string, messageId: string):
     return 0;
   }
   const data = msgSnap.data()!;
-  const batchId = String(data['batchId'] || '');
-  if (!batchId || data['undone'] === true) {
+  if (data['undone'] === true) {
     return 0;
   }
 
-  const tasksSnap = await adminDb
-    .collection('tasks')
-    .where('userId', '==', userId)
-    .where('batchId', '==', batchId)
-    .get();
+  const batchId = String(data['batchId'] || '');
+  const completedTaskIds = Array.isArray(data['completedTaskIds'])
+    ? (data['completedTaskIds'] as unknown[]).filter(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0,
+      )
+    : [];
+
+  if (!batchId && completedTaskIds.length === 0) {
+    return 0;
+  }
 
   const writeBatch = adminDb.batch();
-  tasksSnap.docs.forEach((d) => writeBatch.delete(d.ref));
+  let affectedCount = 0;
+
+  if (batchId) {
+    const tasksSnap = await adminDb
+      .collection('tasks')
+      .where('userId', '==', userId)
+      .where('batchId', '==', batchId)
+      .get();
+    tasksSnap.docs.forEach((d) => writeBatch.delete(d.ref));
+    affectedCount += tasksSnap.size;
+  }
+
+  const msRevertIds: string[] = [];
+  for (const taskId of completedTaskIds) {
+    const tRef = adminDb.collection('tasks').doc(taskId);
+    const tSnap = await tRef.get();
+    if (tSnap.exists && tSnap.data()?.['userId'] === userId && tSnap.data()?.['completed'] === true) {
+      writeBatch.update(tRef, {
+        completed: false,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      affectedCount += 1;
+      if (String(tSnap.data()?.['msTaskId'] || '')) {
+        msRevertIds.push(taskId);
+      }
+    }
+  }
+
   writeBatch.update(msgRef, { undone: true });
   await writeBatch.commit();
 
-  return tasksSnap.size;
+  if (msRevertIds.length > 0) {
+    await Promise.all(
+      msRevertIds.map((taskId) =>
+        syncSingleTaskCompletionToMicrosoft(userId, taskId, false).catch(() => {}),
+      ),
+    );
+  }
+
+  return affectedCount;
 }

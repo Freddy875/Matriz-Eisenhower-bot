@@ -36,6 +36,7 @@ export interface ClassificationResult {
   needsClarification: boolean;
   extractedText: string;
   activities: ClassifiedActivity[];
+  completedTaskIds: string[];
 }
 
 const CLASSIFICATION_SYSTEM_INSTRUCTION = `Eres un asistente amable en español de México para la app "Matriz Eisenhower".
@@ -46,11 +47,12 @@ Tu trabajo es recibir actividades que el usuario escribe, dicta o envía en una 
 - q4: No urgente y no importante (distracciones, tareas prescindibles, ocio sin prioridad, cosas que pueden esperar o eliminarse).
 
 Reglas estrictas:
-1. Si un mensaje trae muchas actividades, sepáralas TODAS en elementos claros, breves y accionables (máximo 120 caracteres cada una).
-2. Si el mensaje es confuso o no contiene ninguna actividad entendible, deja "activities" vacío, marca "needsClarification": true y haz UNA SOLA pregunta corta y amable.
-3. Responde siempre en texto sencillo, cercano y amable, en español de México, en 1 a 3 frases máximo. Sin emojis.
-4. No incluyas líneas sobre tokens, planes o saldo en tu respuesta; el servidor las agrega por separado.
-5. Devuelve ÚNICAMENTE el JSON que cumple con el esquema.`;
+1. Si un mensaje trae muchas actividades nuevas, sepáralas TODAS en elementos claros, breves y accionables (máximo 120 caracteres cada una) dentro de "activities".
+2. Si el usuario indica que YA completó, terminó o hizo alguna actividad que aparece como pendiente en el contexto con su [id:...], incluye únicamente esos IDs exactos en "completedTaskIds" y NO las vuelvas a agregar en "activities". Nunca inventes IDs.
+3. Si el mensaje es confuso y no contiene actividades nuevas ni actividades por marcar como completadas, deja "activities" y "completedTaskIds" vacíos, marca "needsClarification": true y haz UNA SOLA pregunta corta y amable.
+4. Responde siempre en texto sencillo, cercano y amable, en español de México, en 1 a 3 frases máximo. Sin emojis.
+5. No incluyas líneas sobre tokens, planes o saldo en tu respuesta; el servidor las agrega por separado.
+6. Devuelve ÚNICAMENTE el JSON que cumple con el esquema.`;
 
 const CLASSIFICATION_SCHEMA = {
   type: 'object',
@@ -85,8 +87,15 @@ const CLASSIFICATION_SCHEMA = {
         required: ['title', 'quadrant'],
       },
     },
+    completedTaskIds: {
+      type: 'array',
+      items: {
+        type: 'string',
+      },
+      description: 'IDs exactos de actividades existentes en contexto que el usuario dijo que ya completó.',
+    },
   },
-  required: ['reply', 'needsClarification', 'extractedText', 'activities'],
+  required: ['reply', 'needsClarification', 'extractedText', 'activities', 'completedTaskIds'],
 };
 
 function sanitizeClassificationResult(rawText: string | undefined): ClassificationResult {
@@ -112,16 +121,32 @@ function sanitizeClassificationResult(rawText: string | undefined): Classificati
         .slice(0, 40)
     : [];
 
+  const completedTaskIds: string[] = Array.isArray(parsed.completedTaskIds)
+    ? Array.from(
+        new Set(
+          parsed.completedTaskIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim().slice(0, 64)),
+        ),
+      ).slice(0, 40)
+    : [];
+
   return {
     reply:
       typeof parsed.reply === 'string' && parsed.reply.trim()
         ? parsed.reply.trim().slice(0, 1000)
         : activities.length > 0
           ? 'Listo, organicé tus actividades en la matriz del día.'
-          : 'No alcancé a identificar tus actividades. ¿Me puedes decir qué pendientes quieres agregar?',
-    needsClarification: Boolean(parsed.needsClarification) && activities.length === 0,
+          : completedTaskIds.length > 0
+            ? 'Listo, marqué tus actividades como completadas.'
+            : 'No alcancé a identificar tus actividades. ¿Me puedes decir qué pendientes quieres agregar?',
+    needsClarification:
+      Boolean(parsed.needsClarification) &&
+      activities.length === 0 &&
+      completedTaskIds.length === 0,
     extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText.trim().slice(0, 2000) : '',
     activities,
+    completedTaskIds,
   };
 }
 

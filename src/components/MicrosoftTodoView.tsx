@@ -123,7 +123,10 @@ export function MicrosoftTodoView({
           Microsoft To Do
         </h1>
         <p className="text-[16px] text-white">
-          Exporta tus actividades pendientes a la lista "Matriz Eisenhower" en Microsoft To Do, en el orden exacto de la matriz y con su categoría visible. Exportar no cuesta tokens.
+          Exporta tus actividades a la lista "Matriz Eisenhower" en Microsoft To Do y sincroniza las completadas en ambos sentidos. No cuesta tokens.
+        </p>
+        <p className="text-[16px] text-white">
+          ❗ urgente · ⭐ importante
         </p>
       </div>
 

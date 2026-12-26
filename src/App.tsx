@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
@@ -490,6 +490,77 @@ export default function App() {
     }
   };
 
+  const msSyncInFlightRef = useRef(false);
+  const msLastSyncRef = useRef<{ date: string; at: number }>({ date: '', at: 0 });
+
+  const syncMicrosoftCompleted = useCallback(
+    async (force = false) => {
+      if (!auth.currentUser || !integrations.microsoftConfigured || !profile?.msConnected) {
+        return;
+      }
+      const now = Date.now();
+      if (msSyncInFlightRef.current) return;
+      if (
+        !force &&
+        msLastSyncRef.current.date === selectedDate &&
+        now - msLastSyncRef.current.at < 2000
+      ) {
+        return;
+      }
+      msSyncInFlightRef.current = true;
+      msLastSyncRef.current = { date: selectedDate, at: now };
+      try {
+        await apiFetch<{ synced: boolean; updatedCount: number }>('/api/ms/sync-completed', {
+          method: 'POST',
+          body: JSON.stringify({ date: selectedDate }),
+        });
+      } catch {
+        // Silent background sync; never disrupts the Matrix UI
+      } finally {
+        msSyncInFlightRef.current = false;
+      }
+    },
+    [integrations.microsoftConfigured, profile?.msConnected, selectedDate],
+  );
+
+  // Sync completed tasks from Microsoft To Do / Windows Clock when opening or returning to the Matrix
+  useEffect(() => {
+    if (
+      !authReady ||
+      !uid ||
+      activeNav !== 'matrix' ||
+      !integrations.microsoftConfigured ||
+      !profile?.msConnected
+    ) {
+      return;
+    }
+
+    void syncMicrosoftCompleted(true);
+
+    const handleWindowFocus = () => {
+      void syncMicrosoftCompleted(false);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncMicrosoftCompleted(false);
+      }
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    authReady,
+    uid,
+    activeNav,
+    integrations.microsoftConfigured,
+    profile?.msConnected,
+    syncMicrosoftCompleted,
+  ]);
+
   const handleExportMicrosoft = useCallback(async () => {
     setMsExporting(true);
     setMsStatusMessage(null);
@@ -497,6 +568,7 @@ export default function App() {
     try {
       const res = await apiFetch<{
         exportedCount: number;
+        updatedCount?: number;
         skippedCount: number;
         totalPending: number;
         listName: string;
@@ -505,15 +577,23 @@ export default function App() {
         body: JSON.stringify({ date: selectedDate }),
       });
 
-      if (res.totalPending === 0) {
-        setMsStatusMessage('No hay actividades pendientes para exportar en este día.');
-      } else if (res.exportedCount === 0) {
+      const created = res.exportedCount || 0;
+      const updated = res.updatedCount || 0;
+      const fmtCount = (n: number) => `${n} ${n === 1 ? 'actividad' : 'actividades'}`;
+
+      if (created === 0 && updated === 0) {
+        setMsStatusMessage('No hay actividades pendientes para enviar en este día.');
+      } else if (created > 0 && updated > 0) {
         setMsStatusMessage(
-          `Todas tus actividades pendientes (${res.skippedCount}) ya estaban en la lista "${res.listName}".`,
+          `Listo: se enviaron ${fmtCount(created)} nuevas y se actualizaron ${updated} en "${res.listName}" en Microsoft To Do.`,
+        );
+      } else if (created > 0) {
+        setMsStatusMessage(
+          `Listo: se enviaron ${fmtCount(created)} a "${res.listName}" en Microsoft To Do.`,
         );
       } else {
         setMsStatusMessage(
-          `Listo: se enviaron ${res.exportedCount} actividades a "${res.listName}" en Microsoft To Do${res.skippedCount > 0 ? ` (${res.skippedCount} ya existían y no se duplicaron)` : ''}.`,
+          `Listo: se actualizaron ${fmtCount(updated)} en "${res.listName}" en Microsoft To Do.`,
         );
       }
     } catch (err) {
