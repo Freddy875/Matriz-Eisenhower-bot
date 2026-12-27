@@ -716,16 +716,22 @@ app.post('/api/ms/export', requireFirebaseAuth, async (req: AuthenticatedRequest
 app.post('/api/ms/tasks/:taskId/sync', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const taskId = req.params['taskId'];
-    const { title, quadrant, completed } = req.body as {
+    const { title, quadrant, completed, refreshOnly } = req.body as {
       title?: string;
       quadrant?: string;
       completed?: boolean;
+      refreshOnly?: boolean;
     };
     if (!taskId) {
       res.status(400).json({ error: 'Falta el identificador de la actividad.' });
       return;
     }
-    const overrides: { title?: string; quadrant?: QuadrantKey; completed?: boolean } = {};
+    const overrides: {
+      title?: string;
+      quadrant?: QuadrantKey;
+      completed?: boolean;
+      refreshOnly?: boolean;
+    } = {};
     if (typeof title === 'string') {
       overrides.title = title.trim().slice(0, 300);
     }
@@ -734,6 +740,9 @@ app.post('/api/ms/tasks/:taskId/sync', requireFirebaseAuth, async (req: Authenti
     }
     if (typeof completed === 'boolean') {
       overrides.completed = completed;
+    }
+    if (refreshOnly === true) {
+      overrides.refreshOnly = true;
     }
     const result = await syncSingleTaskToMicrosoft(req.user!.uid, taskId, overrides);
     res.json(result);

@@ -37,6 +37,7 @@
         "source": { "type": "string", "enum": ["app", "telegram", "manual"] },
         "batchId": { "type": "string", "maxLength": 128 },
         "msTaskId": { "type": "string", "maxLength": 256 },
+        "sortOrder": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

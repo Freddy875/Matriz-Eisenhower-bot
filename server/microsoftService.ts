@@ -796,7 +796,7 @@ export async function exportTasksToMicrosoftToDo(
 export async function syncSingleTaskToMicrosoft(
   userId: string,
   taskId: string,
-  overrides?: { title?: string; quadrant?: QuadrantKey; completed?: boolean },
+  overrides?: { title?: string; quadrant?: QuadrantKey; completed?: boolean; refreshOnly?: boolean },
 ): Promise<{ synced: boolean }> {
   const taskSnap = await adminDb.collection('tasks').doc(taskId).get();
   if (!taskSnap.exists || taskSnap.data()?.['userId'] !== userId) {
@@ -819,7 +819,7 @@ export async function syncSingleTaskToMicrosoft(
     await triggerSilentTelegramRefresh(userId, date);
   }
 
-  if (!isMicrosoftConfigured() || !msTaskId) {
+  if (overrides?.refreshOnly || !isMicrosoftConfigured() || !msTaskId) {
     return { synced: false };
   }
 

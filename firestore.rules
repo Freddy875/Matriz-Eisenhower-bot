@@ -47,7 +47,7 @@ service cloud.firestore {
           'userId', 'title', 'quadrant', 'date', 'completed', 'source', 'batchId', 'msTaskId', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'userId', 'title', 'quadrant', 'date', 'completed', 'source', 'batchId', 'msTaskId', 'createdAt', 'updatedAt'
+          'userId', 'title', 'quadrant', 'date', 'completed', 'source', 'batchId', 'msTaskId', 'sortOrder', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.userId)
         && data.userId == request.auth.uid
@@ -58,6 +58,7 @@ service cloud.firestore {
         && isValidTaskSource(data.source)
         && data.batchId is string && data.batchId.size() <= 128
         && data.msTaskId is string && data.msTaskId.size() <= 256
+        && (!('sortOrder' in data) || data.sortOrder is number)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -126,7 +127,7 @@ service cloud.firestore {
         && incoming().msTaskId == existing().msTaskId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'quadrant', 'date', 'completed', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'quadrant', 'date', 'completed', 'sortOrder', 'updatedAt']);
       allow delete: if isSignedIn() && isValidId(taskId) && existing().userId == request.auth.uid;
     }
 

@@ -18,12 +18,12 @@ import {
   Menu,
   MessageCircle,
   ShieldCheck,
-  User,
   X,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { apiFetch, ApiError } from './lib/api';
 import { getTodayLocalIso } from './lib/dates';
+import { compareMatrixTasks } from './lib/taskOrder';
 import { TOKEN_CONFIG, type PlanTier, type QuadrantKey, type TokenSnapshot } from './config/tokens';
 import { AuthScreen } from './components/AuthScreen';
 import { BrandLogo } from './components/BrandLogo';
@@ -154,11 +154,28 @@ function deriveTokenSnapshotFromUserDoc(data: Record<string, unknown>): TokenSna
   };
 }
 
+const SIDEBAR_STORAGE_KEY = 'matriz_sidebar_open';
+
+function readInitialDesktopSidebarOpen(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const saved = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (saved === 'false') return false;
+    if (saved === 'true') return true;
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [activeNav, setActiveNav] = useState<NavSection>(
     () => readRequestedSectionFromUrl() || 'matrix',
+  );
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState<boolean>(
+    readInitialDesktopSidebarOpen,
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -193,6 +210,27 @@ export default function App() {
   const [msExporting, setMsExporting] = useState(false);
   const [msStatusMessage, setMsStatusMessage] = useState<string | null>(null);
   const [msErrorMessage, setMsErrorMessage] = useState<string | null>(null);
+
+  // Persist desktop sidebar preference across visits
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, desktopSidebarOpen ? 'true' : 'false');
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [desktopSidebarOpen]);
+
+  // Close mobile drawer on Escape
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
@@ -315,11 +353,14 @@ export default function App() {
               source: (data['source'] as 'app' | 'telegram' | 'manual') || 'app',
               batchId: String(data['batchId'] || ''),
               msTaskId: String(data['msTaskId'] || ''),
-              _createdAtMs: toTimestampMs(data['createdAt']),
+              sortOrder:
+                typeof data['sortOrder'] === 'number' && Number.isFinite(data['sortOrder'])
+                  ? (data['sortOrder'] as number)
+                  : undefined,
+              createdAtMs: toTimestampMs(data['createdAt']),
             };
           })
-          .sort((a, b) => a._createdAtMs - b._createdAtMs)
-          .map(({ _createdAtMs: _unused, ...rest }) => rest);
+          .sort(compareMatrixTasks);
         setTasks(list);
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'tasks'),
@@ -643,7 +684,6 @@ export default function App() {
     { id: 'telegram', label: 'Conectar Telegram', icon: MessageCircle },
     { id: 'microsoft', label: 'Microsoft To Do', icon: CheckSquare },
     { id: 'plans', label: 'Planes', icon: CreditCard },
-    { id: 'account', label: 'Mi cuenta', icon: User },
     ...(isAdmin ? [{ id: 'payments' as NavSection, label: 'Pagos', icon: ShieldCheck, adminOnly: true }] : []),
   ];
 
@@ -655,46 +695,38 @@ export default function App() {
   return (
     <div className="min-h-screen bg-black text-white flex flex-col lg:flex-row">
       {/* Mobile Header */}
-      <header className="lg:hidden sticky top-0 z-40 bg-[#141414] border-b-2 border-[#E5172B] px-[15px] py-[10px] flex items-center justify-between gap-[15px]">
-        <div className="flex items-center gap-[12px]">
+      <header className="lg:hidden sticky top-0 z-40 bg-[#141414] border-b-2 border-[#E5172B] px-[15px] py-[10px] flex items-center justify-between gap-[10px]">
+        <div className="flex items-center gap-[10px] min-w-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
             aria-label={mobileMenuOpen ? 'Cerrar menú' : 'Abrir menú'}
-            className="eisenhower-btn-outline px-[10px] flex items-center justify-center"
+            aria-expanded={mobileMenuOpen}
+            className="eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
           >
             {mobileMenuOpen ? <X size={22} strokeWidth={2} /> : <Menu size={22} strokeWidth={2} />}
           </button>
-          <BrandLogo size={36} />
-          <span className="text-[20px] font-bold text-white whitespace-nowrap">
+          <BrandLogo size={32} />
+          <span className="text-[18px] font-bold text-white whitespace-nowrap truncate">
             Matriz Eisenhower
           </span>
         </div>
 
-        <div className="flex items-center gap-[10px]">
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => handleNavSelect('payments')}
-              aria-label={`Pagos pendientes por revisar: ${pendingPaymentsCount}`}
-              className="relative eisenhower-btn-outline px-[10px] flex items-center justify-center"
-            >
-              <Bell size={20} strokeWidth={2} />
-              {pendingPaymentsCount > 0 && (
-                <span className="absolute -top-[8px] -right-[8px] min-w-[24px] h-[24px] px-[6px] rounded-[10px] bg-[#E5172B] border-2 border-black text-white text-[13px] font-bold flex items-center justify-center tabular-nums">
-                  {pendingPaymentsCount}
-                </span>
-              )}
-            </button>
-          )}
-          <UserAvatarMenu
-            displayName={profile?.displayName || firebaseUser.displayName || 'Usuario'}
-            email={firebaseUser.email || ''}
-            photoURL={firebaseUser.photoURL || null}
-            tokens={tokens}
-            onGoToAccount={() => handleNavSelect('account')}
-          />
-        </div>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => handleNavSelect('payments')}
+            aria-label={`Pagos pendientes por revisar: ${pendingPaymentsCount}`}
+            className="relative eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
+          >
+            <Bell size={20} strokeWidth={2} />
+            {pendingPaymentsCount > 0 && (
+              <span className="absolute -top-[8px] -right-[8px] min-w-[24px] h-[24px] px-[6px] rounded-[10px] bg-[#E5172B] border-2 border-black text-white text-[13px] font-bold flex items-center justify-center tabular-nums">
+                {pendingPaymentsCount}
+              </span>
+            )}
+          </button>
+        )}
       </header>
 
       {/* Mobile Backdrop */}
@@ -709,18 +741,26 @@ export default function App() {
       {/* Sidebar */}
       <aside
         aria-label="Navegación principal"
-        className={`fixed lg:sticky top-0 left-0 z-50 lg:z-20 h-screen w-[270px] shrink-0 bg-[#141414] border-r-2 border-[#E5172B] p-[25px] flex flex-col justify-between gap-[25px] transition-transform duration-200 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-        }`}
+        className={`fixed lg:sticky top-0 left-0 z-50 lg:z-20 h-screen w-[275px] shrink-0 bg-[#141414] border-r-2 border-[#E5172B] p-[20px] flex flex-col justify-between gap-[20px] transition-transform duration-200 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        } ${desktopSidebarOpen ? 'lg:translate-x-0 lg:flex' : 'lg:hidden'}`}
       >
-        <div className="flex flex-col gap-[25px]">
-          <div className="flex items-center justify-between gap-[12px]">
-            <div className="flex items-center gap-[12px]">
-              <BrandLogo size={44} />
-              <span className="text-[20px] font-bold leading-tight text-white">
-                Matriz Eisenhower
-              </span>
-            </div>
+        <div className="flex flex-col gap-[20px] min-h-0 flex-1 overflow-y-auto">
+          <div className="flex items-center justify-between gap-[10px]">
+            <button
+              type="button"
+              onClick={() => {
+                if (window.matchMedia('(min-width: 1024px)').matches) {
+                  setDesktopSidebarOpen(false);
+                } else {
+                  setMobileMenuOpen(false);
+                }
+              }}
+              aria-label="Ocultar barra lateral"
+              className="eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
+            >
+              <Menu size={22} strokeWidth={2} />
+            </button>
 
             {isAdmin && (
               <button
@@ -737,6 +777,13 @@ export default function App() {
                 )}
               </button>
             )}
+          </div>
+
+          <div className="flex items-center gap-[12px]">
+            <BrandLogo size={42} />
+            <span className="text-[20px] font-bold leading-tight text-white">
+              Matriz Eisenhower
+            </span>
           </div>
 
           <nav className="flex flex-col gap-[12px]">
@@ -770,25 +817,8 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Footer account summary in sidebar */}
-        <div className="pt-[20px] border-t-2 border-[#E5172B]/40 flex flex-col gap-[6px]">
-          <span className="text-[16px] text-white truncate">
-            {profile?.displayName || firebaseUser.displayName || 'Usuario'}
-          </span>
-          <span className="text-[14px] text-white/75 truncate">{firebaseUser.email}</span>
-          {tokens && (
-            <span className="text-[14px] text-white tabular-nums">
-              Plan {tokens.plan === 'premium' || tokens.isAdmin ? 'Premium' : 'Gratis'} ·{' '}
-              {tokens.dailyRemaining}/{tokens.dailyLimit} hoy
-            </span>
-          )}
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex-1 min-w-0 p-[20px] lg:p-[35px] pb-[100px]">
-        {/* Desktop Top-Right Avatar Bar */}
-        <div className="hidden lg:flex items-center justify-end gap-[12px] mb-[20px]">
+        {/* Footer account menu trigger (only photo + name; expands upward) */}
+        <div className="pt-[16px] border-t-2 border-[#E5172B]/40 shrink-0">
           <UserAvatarMenu
             displayName={profile?.displayName || firebaseUser.displayName || 'Usuario'}
             email={firebaseUser.email || ''}
@@ -797,6 +827,49 @@ export default function App() {
             onGoToAccount={() => handleNavSelect('account')}
           />
         </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Desktop Top Bar when sidebar is hidden (keeps menu icon & admin payment alert always visible without overlapping content) */}
+        {!desktopSidebarOpen && (
+          <div className="hidden lg:flex sticky top-0 z-30 bg-[#141414] border-b-2 border-[#E5172B] px-[20px] py-[10px] items-center justify-between gap-[15px]">
+            <div className="flex items-center gap-[12px]">
+              <button
+                type="button"
+                onClick={() => setDesktopSidebarOpen(true)}
+                aria-label="Mostrar barra lateral"
+                aria-expanded={false}
+                className="eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
+              >
+                <Menu size={22} strokeWidth={2} />
+              </button>
+              <BrandLogo size={32} />
+              <span className="text-[18px] font-bold text-white whitespace-nowrap">
+                Matriz Eisenhower
+              </span>
+            </div>
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => handleNavSelect('payments')}
+                aria-label={`Pagos pendientes por revisar: ${pendingPaymentsCount}`}
+                className="relative eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
+              >
+                <Bell size={20} strokeWidth={2} />
+                {pendingPaymentsCount > 0 && (
+                  <span className="absolute -top-[8px] -right-[8px] min-w-[24px] h-[24px] px-[6px] rounded-[10px] bg-[#E5172B] border-2 border-black text-white text-[13px] font-bold flex items-center justify-center tabular-nums">
+                    {pendingPaymentsCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Main Content */}
+        <main className="flex-1 min-w-0 p-[20px] lg:p-[35px] pb-[100px]">
 
         {serverBannerError && (
           <div
@@ -910,6 +983,7 @@ export default function App() {
           />
         )}
       </main>
+      </div>
 
       {/* Floating Draggable Chat Bubble */}
       <ChatBubble

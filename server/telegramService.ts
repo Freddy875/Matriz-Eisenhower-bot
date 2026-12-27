@@ -28,6 +28,11 @@ import {
   type QuadrantKey,
   type TokenSnapshot,
 } from '../src/config/tokens.ts';
+import {
+  buildInlineSaveResults,
+  canUseInlineSwitchForText,
+  stripLeadingBotMention,
+} from './telegramEditUtils.ts';
 
 export const DEFAULT_TELEGRAM_BOT_USERNAME = 'MatrizEisenhower_bot';
 
@@ -83,6 +88,7 @@ interface TelegramWebhookInfo {
   pending_update_count?: number;
   last_error_date?: number;
   last_error_message?: string;
+  allowed_updates?: string[];
 }
 
 const tgRuntimeState = ((globalThis as unknown as {
@@ -125,7 +131,8 @@ async function registerBotCommands(): Promise<void> {
   await telegramApi('setMyCommands', {
     commands: [
       { command: 'start', description: 'Iniciar o vincular cuenta' },
-      { command: 'tareas', description: 'Ver, editar o completar tus actividades de hoy' },
+      { command: 'tareas', description: 'Ver y marcar tus actividades de hoy' },
+      { command: 'editar', description: 'Cambiar texto o eliminar actividades de hoy' },
       { command: 'hoy', description: 'Ver tu matriz de hoy' },
       { command: 'premium', description: 'Ver datos para pasar a Plan Premium' },
       { command: 'ayuda', description: 'Ver qué hace cada botón y comando' },
@@ -183,11 +190,13 @@ export async function ensureTelegramWebhookConfigured(): Promise<{
   try {
     const info = await telegramApi<TelegramWebhookInfo>('getWebhookInfo', {});
     const currentUrl = (info.url || '').trim();
-    if (currentUrl !== webhookUrl || Boolean(info.last_error_message)) {
+    const currentAllowed = Array.isArray(info.allowed_updates) ? info.allowed_updates : [];
+    const needsInlineQueryUpdate = !currentAllowed.includes('inline_query');
+    if (currentUrl !== webhookUrl || needsInlineQueryUpdate || Boolean(info.last_error_message)) {
       await telegramApi('setWebhook', {
         url: webhookUrl,
         secret_token: secretToken,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message', 'callback_query', 'inline_query'],
       });
     }
     await registerBotCommands();
@@ -392,6 +401,7 @@ interface TelegramInlineButton {
   callback_data?: string;
   url?: string;
   copy_text?: { text: string };
+  switch_inline_query_current_chat?: string;
 }
 
 function makeOpenAppButton(
@@ -418,6 +428,7 @@ const TELEGRAM_QUADRANT_COLOR: Record<QuadrantKey, string> = {
 };
 
 const TASKS_PER_PAGE = 8;
+const EDIT_TASKS_PER_PAGE = 10;
 
 const TELEGRAM_EMOJI_LEGEND = [
   'Botones en cada respuesta:',
@@ -452,7 +463,25 @@ interface OrderedTaskItem {
   quadrant: QuadrantKey;
   completed: boolean;
   msTaskId: string;
+  sortOrder: number | null;
   createdAtMs: number;
+}
+
+function compareOrderedTasks(
+  a: { quadrant: QuadrantKey; sortOrder: number | null; createdAtMs: number; id: string },
+  b: { quadrant: QuadrantKey; sortOrder: number | null; createdAtMs: number; id: string },
+): number {
+  const qDiff = QUADRANT_ORDER.indexOf(a.quadrant) - QUADRANT_ORDER.indexOf(b.quadrant);
+  if (qDiff !== 0) return qDiff;
+  const aHas = typeof a.sortOrder === 'number' && Number.isFinite(a.sortOrder);
+  const bHas = typeof b.sortOrder === 'number' && Number.isFinite(b.sortOrder);
+  if (aHas && bHas) {
+    if (a.sortOrder! !== b.sortOrder!) return a.sortOrder! - b.sortOrder!;
+  } else if (aHas !== bHas) {
+    return aHas ? -1 : 1;
+  }
+  if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+  return a.id.localeCompare(b.id);
 }
 
 async function getOrderedTasksForDate(userId: string, date: string): Promise<OrderedTaskItem[]> {
@@ -466,30 +495,41 @@ async function getOrderedTasksForDate(userId: string, date: string): Promise<Ord
     const data = d.data();
     const rawQ = String(data['quadrant'] || 'q4') as QuadrantKey;
     const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+    const rawOrder = data['sortOrder'];
     return {
       id: d.id,
       title: String(data['title'] || ''),
       quadrant,
       completed: Boolean(data['completed']),
       msTaskId: String(data['msTaskId'] || ''),
+      sortOrder: typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : null,
       createdAtMs: getCreatedAtMillis(data['createdAt']),
     };
   });
 
-  items.sort((a, b) => {
-    const qDiff = QUADRANT_ORDER.indexOf(a.quadrant) - QUADRANT_ORDER.indexOf(b.quadrant);
-    if (qDiff !== 0) return qDiff;
-    return a.createdAtMs - b.createdAtMs;
-  });
+  items.sort(compareOrderedTasks);
 
   return items;
+}
+
+async function clearPendingEditState(
+  chatRef: FirebaseFirestore.DocumentReference,
+): Promise<void> {
+  await chatRef
+    .update({
+      awaitingEditTaskId: null,
+      awaitingEditChecklistMsgId: null,
+      awaitingEditChecklistPage: null,
+      awaitingEditPromptMsgId: null,
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    .catch(() => {});
 }
 
 async function buildTasksChecklistView(
   userId: string,
   date: string,
   requestedPage: number,
-  confirmDeleteTaskId?: string | null,
 ): Promise<{
   text: string;
   safePage: number;
@@ -527,14 +567,6 @@ async function buildTasksChecklistView(
     lines.push(`Página ${safePage + 1} de ${totalPages}`);
   }
 
-  const confirmTarget = confirmDeleteTaskId
-    ? pageTasks.find((t) => t.id === confirmDeleteTaskId)
-    : undefined;
-  if (confirmTarget) {
-    lines.push('');
-    lines.push(`🗑️ ¿Eliminar "${truncateTaskButtonTitle(confirmTarget.title, 60)}"?`);
-  }
-
   const rows: TelegramInlineButton[][] = [];
   for (const task of pageTasks) {
     rows.push([
@@ -543,17 +575,6 @@ async function buildTasksChecklistView(
         callback_data: `tl:tg:${safePage}:${task.id}`,
       },
     ]);
-    if (confirmDeleteTaskId && confirmDeleteTaskId === task.id) {
-      rows.push([
-        { text: '🗑️ Sí, eliminar', callback_data: `tl:dl:${safePage}:${task.id}` },
-        { text: 'Cancelar', callback_data: `tl:dc:${safePage}` },
-      ]);
-    } else {
-      rows.push([
-        { text: '✏️ Editar', callback_data: `tl:ed:${safePage}:${task.id}` },
-        { text: '🗑️ Eliminar', callback_data: `tl:da:${safePage}:${task.id}` },
-      ]);
-    }
   }
 
   if (totalPages > 1) {
@@ -568,6 +589,7 @@ async function buildTasksChecklistView(
     rows.push(navRow);
   }
 
+  rows.push([{ text: '✏️ Editar tareas', callback_data: 'te:open' }]);
   rows.push([
     { text: '🔄 Actualizar', callback_data: `tl:rf:${safePage}` },
     { text: '✖️ Cerrar', callback_data: 'tl:close' },
@@ -577,6 +599,141 @@ async function buildTasksChecklistView(
     text: lines.join('\n'),
     safePage,
     reply_markup: { inline_keyboard: rows },
+  };
+}
+
+async function buildEditTasksListView(
+  userId: string,
+  date: string,
+  requestedPage: number,
+): Promise<{
+  text: string;
+  safePage: number;
+  reply_markup: { inline_keyboard: TelegramInlineButton[][] };
+}> {
+  const tasks = await getOrderedTasksForDate(userId, date);
+  const total = tasks.length;
+
+  if (total === 0) {
+    return {
+      text: '📭 Aún no tienes actividades para editar.',
+      safePage: 0,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '🔄 Actualizar', callback_data: 'te:rf:0' },
+            { text: '✖️ Cerrar', callback_data: 'te:close' },
+          ],
+        ],
+      },
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / EDIT_TASKS_PER_PAGE));
+  const safePage = Math.max(0, Math.min(Number.isFinite(requestedPage) ? requestedPage : 0, totalPages - 1));
+  const startIdx = safePage * EDIT_TASKS_PER_PAGE;
+  const pageTasks = tasks.slice(startIdx, startIdx + EDIT_TASKS_PER_PAGE);
+
+  const lines: string[] = ['✏️ Elige el número de la tarea que quieres cambiar o eliminar:'];
+  if (totalPages > 1) {
+    lines.push(`Página ${safePage + 1} de ${totalPages}`);
+  }
+  lines.push('');
+
+  const numberButtons: TelegramInlineButton[] = [];
+  pageTasks.forEach((task, idx) => {
+    const num = startIdx + idx + 1;
+    const statusEmoji = task.completed ? '✅' : '⬜';
+    lines.push(`${num}. ${statusEmoji} ${TELEGRAM_QUADRANT_COLOR[task.quadrant]} ${task.title}`);
+    numberButtons.push({
+      text: String(num),
+      callback_data: `te:pk:${safePage}:${task.id}`,
+    });
+  });
+
+  // Safety cap in case user has many maximum-length titles on one page
+  const fullText = lines.join('\n');
+  const messageText = fullText.length > 4000 ? `${fullText.slice(0, 3995)}…` : fullText;
+
+  const rows: TelegramInlineButton[][] = [];
+  for (let i = 0; i < numberButtons.length; i += 5) {
+    rows.push(numberButtons.slice(i, i + 5));
+  }
+
+  if (totalPages > 1) {
+    const navRow: TelegramInlineButton[] = [];
+    if (safePage > 0) {
+      navRow.push({ text: '⬅️', callback_data: `te:pg:${safePage - 1}` });
+    }
+    navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: 'te:noop' });
+    if (safePage < totalPages - 1) {
+      navRow.push({ text: '➡️', callback_data: `te:pg:${safePage + 1}` });
+    }
+    rows.push(navRow);
+  }
+
+  rows.push([
+    { text: '🔄 Actualizar', callback_data: `te:rf:${safePage}` },
+    { text: '✖️ Cerrar', callback_data: 'te:close' },
+  ]);
+
+  return {
+    text: messageText,
+    safePage,
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function buildEditTaskDetailView(
+  task: { id: string; title: string; quadrant: QuadrantKey; completed: boolean },
+  page: number,
+): {
+  text: string;
+  reply_markup: { inline_keyboard: TelegramInlineButton[][] };
+} {
+  const statusLabel = task.completed ? '✅ Hecha' : '⬜ Pendiente';
+  const text = `${TELEGRAM_QUADRANT_COLOR[task.quadrant]} ${statusLabel}\n\n${task.title}`;
+  const changeTextButton: TelegramInlineButton = canUseInlineSwitchForText(task.title)
+    ? {
+        text: '✏️ Cambiar texto',
+        switch_inline_query_current_chat: task.title.replace(/\s+/g, ' ').trim(),
+      }
+    : {
+        text: '✏️ Cambiar texto',
+        callback_data: `te:tx:${page}:${task.id}`,
+      };
+
+  return {
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [changeTextButton],
+        [
+          { text: '🗑️ Eliminar', callback_data: `te:da:${page}:${task.id}` },
+          { text: '↩️ Regresar', callback_data: `te:bk:${page}` },
+        ],
+      ],
+    },
+  };
+}
+
+function buildEditDeleteConfirmView(
+  task: { id: string; title: string; quadrant: QuadrantKey },
+  page: number,
+): {
+  text: string;
+  reply_markup: { inline_keyboard: TelegramInlineButton[][] };
+} {
+  return {
+    text: `🗑️ ¿Eliminar esta tarea?\n\n${TELEGRAM_QUADRANT_COLOR[task.quadrant]} ${task.title}`,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🗑️ Sí, eliminar', callback_data: `te:dl:${page}:${task.id}` },
+          { text: '↩️ Regresar', callback_data: `te:pk:${page}:${task.id}` },
+        ],
+      ],
+    },
   };
 }
 
@@ -622,9 +779,8 @@ async function editTasksChecklistMessage(
   userId: string,
   date: string,
   page: number,
-  confirmDeleteTaskId?: string | null,
 ): Promise<void> {
-  const view = await buildTasksChecklistView(userId, date, page, confirmDeleteTaskId);
+  const view = await buildTasksChecklistView(userId, date, page);
   try {
     await telegramApi('editMessageText', {
       chat_id: chatId,
@@ -642,6 +798,61 @@ async function editTasksChecklistMessage(
     lastChecklistMsgId: messageId,
     lastChecklistDate: date,
     lastChecklistPage: view.safePage,
+    updatedAt: FieldValue.serverTimestamp(),
+  }).catch(() => {});
+}
+
+async function sendEditTasksListMessage(
+  chatId: number | string,
+  userId: string,
+  date: string,
+): Promise<void> {
+  await syncChangesFromMicrosoft(userId, date).catch(() => {});
+  const view = await buildEditTasksListView(userId, date, 0);
+  const sent = await telegramApi<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: view.text,
+    reply_markup: view.reply_markup,
+  });
+  await adminDb.collection('telegramChats').doc(String(chatId)).update({
+    awaitingEditTaskId: null,
+    awaitingEditChecklistMsgId: null,
+    awaitingEditChecklistPage: null,
+    awaitingEditPromptMsgId: null,
+    lastEditListMsgId: sent?.message_id || null,
+    lastEditListDate: date,
+    lastEditListPage: view.safePage,
+    lastEditListMode: 'list',
+    updatedAt: FieldValue.serverTimestamp(),
+  }).catch(() => {});
+}
+
+async function editEditTasksListMessage(
+  chatId: number | string,
+  messageId: number,
+  userId: string,
+  date: string,
+  page: number,
+): Promise<void> {
+  const view = await buildEditTasksListView(userId, date, page);
+  try {
+    await telegramApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: view.text,
+      reply_markup: view.reply_markup,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!msg.toLowerCase().includes('message is not modified')) {
+      throw err;
+    }
+  }
+  await adminDb.collection('telegramChats').doc(String(chatId)).update({
+    lastEditListMsgId: messageId,
+    lastEditListDate: date,
+    lastEditListPage: view.safePage,
+    lastEditListMode: 'list',
     updatedAt: FieldValue.serverTimestamp(),
   }).catch(() => {});
 }
@@ -700,6 +911,16 @@ export async function refreshLatestTelegramMessagesForUser(
     const hoyDate = String(chatData['lastHoyDate'] || '');
     if (hoyMsgId > 0 && hoyDate === date) {
       await editHoySummaryMessage(chatId, hoyMsgId, userId, date).catch(() => {});
+    }
+
+    const editListMsgId = Number(chatData['lastEditListMsgId'] || 0);
+    const editListDate = String(chatData['lastEditListDate'] || '');
+    const editListPage = Number(chatData['lastEditListPage'] || 0);
+    const editListMode = String(chatData['lastEditListMode'] || 'list');
+    if (editListMsgId > 0 && editListDate === date && editListMode === 'list') {
+      await editEditTasksListMessage(chatId, editListMsgId, userId, date, editListPage).catch(
+        () => {},
+      );
     }
   }
 }
@@ -806,18 +1027,12 @@ async function sendPremiumInfoTelegram(chatId: number | string): Promise<void> {
 }
 
 async function getTodayTasksSummary(userId: string, date: string): Promise<string> {
-  const snap = await adminDb
-    .collection('tasks')
-    .where('userId', '==', userId)
-    .where('date', '==', date)
-    .get();
-  if (snap.empty) return 'Sin actividades registradas hoy.';
+  const items = await getOrderedTasksForDate(userId, date);
+  if (items.length === 0) return 'Sin actividades registradas hoy.';
   const byQ: Record<QuadrantKey, string[]> = { q1: [], q2: [], q3: [], q4: [] };
-  snap.docs.forEach((d) => {
-    const data = d.data();
-    const q = (data['quadrant'] as QuadrantKey) || 'q4';
-    const donePrefix = data['completed'] ? '✅ ' : '• ';
-    byQ[q].push(`${donePrefix}${String(data['title'] || '')}`);
+  items.forEach((item) => {
+    const donePrefix = item.completed ? '✅ ' : '• ';
+    byQ[item.quadrant].push(`${donePrefix}${item.title}`);
   });
   return QUADRANT_ORDER.filter((q) => byQ[q].length > 0)
     .map((q) => `${TELEGRAM_QUADRANT_LABEL[q]}\n${byQ[q].join('\n')}`)
@@ -848,20 +1063,35 @@ async function getTodayTasksContextWithIds(userId: string, date: string): Promis
     return { summary: 'Sin actividades registradas hoy.', knownTerms, taskById };
   }
 
+  const orderedDocs = snap.docs
+    .map((d) => {
+      const data = d.data();
+      const rawQ = String(data['quadrant'] || 'q4') as QuadrantKey;
+      const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+      const rawOrder = data['sortOrder'];
+      return {
+        doc: d,
+        id: d.id,
+        quadrant,
+        title: String(data['title'] || ''),
+        completed: Boolean(data['completed']),
+        msTaskId: String(data['msTaskId'] || ''),
+        sortOrder: typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : null,
+        createdAtMs: getCreatedAtMillis(data['createdAt']),
+      };
+    })
+    .sort(compareOrderedTasks);
+
   const byQ: Record<QuadrantKey, string[]> = { q1: [], q2: [], q3: [], q4: [] };
-  snap.docs.forEach((d) => {
-    const data = d.data();
-    const q = (data['quadrant'] as QuadrantKey) || 'q4';
-    const title = String(data['title'] || '');
-    const completed = Boolean(data['completed']);
-    if (title) knownTerms.push(title);
-    taskById.set(d.id, {
-      ref: d.ref,
-      title,
-      completed,
-      msTaskId: String(data['msTaskId'] || ''),
+  orderedDocs.forEach((item) => {
+    if (item.title) knownTerms.push(item.title);
+    taskById.set(item.id, {
+      ref: item.doc.ref,
+      title: item.title,
+      completed: item.completed,
+      msTaskId: item.msTaskId,
     });
-    byQ[q].push(`[id:${d.id}] ${completed ? '(completada)' : '(pendiente)'} ${title}`);
+    byQ[item.quadrant].push(`[id:${item.id}] ${item.completed ? '(completada)' : '(pendiente)'} ${item.title}`);
   });
 
   const summary = QUADRANT_ORDER.filter((q) => byQ[q].length > 0)
@@ -898,7 +1128,8 @@ interface TelegramUpdate {
   message?: {
     message_id: number;
     chat: { id: number };
-    from?: { username?: string; first_name?: string };
+    from?: { id?: number; username?: string; first_name?: string };
+    via_bot?: { id?: number; username?: string };
     text?: string;
     caption?: string;
     voice?: { file_id: string; mime_type?: string };
@@ -908,7 +1139,13 @@ interface TelegramUpdate {
   callback_query?: {
     id: string;
     data?: string;
+    from?: { id?: number; username?: string; first_name?: string };
     message?: { chat: { id: number }; message_id: number };
+  };
+  inline_query?: {
+    id: string;
+    from: { id: number; username?: string; first_name?: string };
+    query: string;
   };
 }
 
@@ -922,6 +1159,16 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
   if (recentUpdateIds.size > 2000) {
     const first = recentUpdateIds.values().next().value;
     if (typeof first === 'number') recentUpdateIds.delete(first);
+  }
+
+  // Handle inline queries immediately without writing a dedup doc per keystroke
+  if (update.inline_query) {
+    try {
+      await handleInlineQuery(update.inline_query);
+    } catch (err) {
+      console.error('Telegram inline_query handler error:', err);
+    }
+    return;
   }
 
   // Idempotency lock in Firestore: never process the same Telegram update twice
@@ -1057,7 +1304,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     if (isLinked) {
       await telegramApi('sendMessage', {
         chat_id: chatId,
-        text: '👋 Tu cuenta ya está conectada.\nMándame tus actividades por texto, voz o foto, o usa /tareas, /hoy, /premium o /ayuda.',
+        text: '👋 Tu cuenta ya está conectada.\nMándame tus actividades por texto, voz o foto, o usa /tareas, /editar, /hoy, /premium o /ayuda.',
         reply_markup: {
           inline_keyboard: [
             [{ text: '✅ Mis tareas', callback_data: 'tl:open' }],
@@ -1102,6 +1349,7 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
 
   // 3. Handle /ayuda
   if (/^\/(ayuda|help)(?:@\w+)?$/i.test(text)) {
+    if (chatData['awaitingEditTaskId']) await clearPendingEditState(chatRef);
     await telegramApi('sendMessage', {
       chat_id: chatId,
       text: [
@@ -1110,7 +1358,8 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
         TELEGRAM_EMOJI_LEGEND,
         '',
         'Comandos:',
-        '/tareas — Ver, editar o completar tus actividades de hoy',
+        '/tareas — Ver y marcar tus actividades de hoy',
+        '/editar — Cambiar texto o eliminar actividades de hoy',
         '/hoy — Ver tu matriz de hoy',
         '/premium — Ver datos para Plan Premium',
         '/ayuda — Mostrar esta guía',
@@ -1121,18 +1370,27 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
 
   // 4. Handle /tareas (interactive checklist, 0 tokens)
   if (/^\/tareas(?:@\w+)?$/i.test(text)) {
+    if (chatData['awaitingEditTaskId']) await clearPendingEditState(chatRef);
     await sendTasksChecklistMessage(chatId, userId, today);
+    return;
+  }
+
+  // 4b. Handle /editar (numbered edit/delete menu, 0 tokens)
+  if (/^\/editar(?:@\w+)?$/i.test(text)) {
+    await sendEditTasksListMessage(chatId, userId, today);
     return;
   }
 
   // 5. Handle /premium (available to all linked users including admin to test)
   if (/^\/premium(?:@\w+)?$/i.test(text)) {
+    if (chatData['awaitingEditTaskId']) await clearPendingEditState(chatRef);
     await sendPremiumInfoTelegram(chatId);
     return;
   }
 
   // 6. Handle /hoy (and /matriz alias)
   if (/^\/(matriz|hoy)(?:@\w+)?$/i.test(text)) {
+    if (chatData['awaitingEditTaskId']) await clearPendingEditState(chatRef);
     await syncChangesFromMicrosoft(userId, today).catch(() => {});
     const payload = await buildHoyMessagePayload(userId, today);
     const sent = await telegramApi<{ message_id?: number }>('sendMessage', {
@@ -1237,13 +1495,26 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     return;
   }
 
-  // Handle pending task title edit from /tareas (0 Gemini, 0 tokens)
+  // Handle pending task title edit from /editar (0 Gemini, 0 tokens)
   if (chatData['awaitingEditTaskId'] && text && !text.startsWith('/')) {
     const editTaskId = String(chatData['awaitingEditTaskId']);
-    const editChecklistMsgId = Number(chatData['awaitingEditChecklistMsgId'] || 0);
-    const editChecklistPage = Number(chatData['awaitingEditChecklistPage'] || 0);
+    const editListMsgId = Number(
+      chatData['awaitingEditChecklistMsgId'] || chatData['lastEditListMsgId'] || 0,
+    );
+    const editListPage = Number(
+      chatData['awaitingEditChecklistPage'] ?? chatData['lastEditListPage'] ?? 0,
+    );
     const editPromptMsgId = Number(chatData['awaitingEditPromptMsgId'] || 0);
-    const cleanNewTitle = text.replace(/^(?:❗\s*)+/u, '').trim().slice(0, 300);
+    const botUsername = await getTelegramBotUsername();
+    const cleanNewTitle = stripLeadingBotMention(text, botUsername);
+
+    if (!cleanNewTitle) {
+      await telegramApi('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ El texto no puede estar vacío.',
+      });
+      return;
+    }
 
     await chatRef.update({
       awaitingEditTaskId: null,
@@ -1259,19 +1530,13 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
       );
     }
 
-    if (!cleanNewTitle) {
-      await telegramApi('sendMessage', {
-        chat_id: chatId,
-        text: '⚠️ El texto no puede estar vacío.',
-      });
-      return;
-    }
-
     const taskRef = adminDb.collection('tasks').doc(editTaskId);
     const taskSnap = await taskRef.get();
     if (!taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
-      if (editChecklistMsgId > 0) {
-        await editTasksChecklistMessage(chatId, editChecklistMsgId, userId, today, editChecklistPage).catch(() => {});
+      if (editListMsgId > 0) {
+        await editEditTasksListMessage(chatId, editListMsgId, userId, today, editListPage).catch(
+          () => {},
+        );
       }
       await telegramApi('sendMessage', {
         chat_id: chatId,
@@ -1286,11 +1551,16 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
     });
 
     const taskDate = String(taskSnap.data()?.['date'] || today);
-    await syncSingleTaskToMicrosoft(userId, editTaskId, { title: cleanNewTitle }).catch(() => {});
-    await refreshLatestTelegramMessagesForUser(userId, taskDate);
-    if (editChecklistMsgId > 0) {
-      await editTasksChecklistMessage(chatId, editChecklistMsgId, userId, taskDate, editChecklistPage).catch(() => {});
+    if (editListMsgId > 0) {
+      await editEditTasksListMessage(chatId, editListMsgId, userId, taskDate, editListPage).catch(
+        () => {},
+      );
     }
+    await syncSingleTaskToMicrosoft(userId, editTaskId, { title: cleanNewTitle }).catch(() => {});
+    await telegramApi('sendMessage', {
+      chat_id: chatId,
+      text: '✅ Tarea actualizada',
+    });
     return;
   }
 
@@ -1486,21 +1756,76 @@ async function handleMessage(msg: NonNullable<TelegramUpdate['message']>): Promi
   }
 }
 
-async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_query']>): Promise<void> {
+async function handleInlineQuery(
+  iq: NonNullable<TelegramUpdate['inline_query']>,
+): Promise<void> {
+  const fromId = iq.from?.id;
+  if (!fromId) {
+    await telegramApi('answerInlineQuery', {
+      inline_query_id: iq.id,
+      results: [],
+      cache_time: 0,
+      is_personal: true,
+    }).catch(() => {});
+    return;
+  }
+
+  const chatSnap = await adminDb.collection('telegramChats').doc(String(fromId)).get();
+  const chatData = chatSnap.exists ? chatSnap.data() || {} : {};
+  const userId = String(chatData['userId'] || '');
+  const editTaskId = String(chatData['awaitingEditTaskId'] || '');
+
+  if (!userId || !editTaskId) {
+    await telegramApi('answerInlineQuery', {
+      inline_query_id: iq.id,
+      results: [],
+      cache_time: 0,
+      is_personal: true,
+    }).catch(() => {});
+    return;
+  }
+
+  const taskSnap = await adminDb.collection('tasks').doc(editTaskId).get();
+  if (!taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
+    await telegramApi('answerInlineQuery', {
+      inline_query_id: iq.id,
+      results: [],
+      cache_time: 0,
+      is_personal: true,
+    }).catch(() => {});
+    return;
+  }
+
+  const botUsername = await getTelegramBotUsername();
+  const cleanQuery = stripLeadingBotMention(iq.query || '', botUsername);
+  const results = buildInlineSaveResults(cleanQuery, editTaskId);
+
+  await telegramApi('answerInlineQuery', {
+    inline_query_id: iq.id,
+    results,
+    cache_time: 0,
+    is_personal: true,
+  }).catch(() => {});
+}
+
+async function handleCallbackQuery(
+  cb: NonNullable<TelegramUpdate['callback_query']>,
+): Promise<void> {
   const data = cb.data || '';
   const chatId = cb.message?.chat.id;
   const messageId = cb.message?.message_id;
   if (!chatId) return;
 
   const isChecklistCallback = data.startsWith('tl:');
-  if (!isChecklistCallback) {
+  const isEditMenuCallback = data.startsWith('te:');
+  if (!isChecklistCallback && !isEditMenuCallback) {
     await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
   }
 
   const chatRef = adminDb.collection('telegramChats').doc(String(chatId));
   const chatSnap = await chatRef.get();
   if (!chatSnap.exists || !chatSnap.data()?.['userId']) {
-    if (isChecklistCallback) {
+    if (isChecklistCallback || isEditMenuCallback) {
       await telegramApi('answerCallbackQuery', {
         callback_query_id: cb.id,
         text: 'Primero conecta tu cuenta desde la app.',
@@ -1515,6 +1840,253 @@ async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_quer
   }
   const userId = String(chatSnap.data()!['userId']);
 
+  // /editar numbered menu callbacks (0 Gemini, 0 tokens)
+  if (isEditMenuCallback) {
+    const today = getTodayMexicoDate();
+
+    if (data === 'te:noop') {
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+
+    if (data === 'te:open') {
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      await sendEditTasksListMessage(chatId, userId, today);
+      return;
+    }
+
+    if (data === 'te:close') {
+      await clearPendingEditState(chatRef);
+      await chatRef
+        .update({ lastEditListMsgId: null, lastEditListMode: null })
+        .catch(() => {});
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      if (messageId) {
+        try {
+          await telegramApi('deleteMessage', { chat_id: chatId, message_id: messageId });
+        } catch {
+          await telegramApi('editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '✅ Menú cerrado.',
+            reply_markup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (data.startsWith('te:pg:') || data.startsWith('te:bk:')) {
+      const targetPage = Number.parseInt(data.slice(6), 10) || 0;
+      await clearPendingEditState(chatRef);
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      if (messageId) {
+        await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+      }
+      return;
+    }
+
+    if (data.startsWith('te:rf:')) {
+      const targetPage = Number.parseInt(data.slice(6), 10) || 0;
+      await clearPendingEditState(chatRef);
+      await syncChangesFromMicrosoft(userId, today).catch(() => {});
+      if (messageId) {
+        await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+      }
+      await telegramApi('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: '🔄 Lista actualizada',
+      }).catch(() => {});
+      return;
+    }
+
+    // User tapped a task number in /editar -> show task detail + store awaitingEditTaskId
+    // (must store now because switch_inline_query_current_chat does NOT fire a callback_query)
+    if (data.startsWith('te:pk:')) {
+      const rest = data.slice(6);
+      const sepIdx = rest.indexOf(':');
+      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
+      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
+      const taskSnap = taskId ? await adminDb.collection('tasks').doc(taskId).get() : null;
+
+      if (!taskSnap || !taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
+        await clearPendingEditState(chatRef);
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe. Actualizando...',
+          show_alert: true,
+        }).catch(() => {});
+        if (messageId) {
+          await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+        }
+        return;
+      }
+
+      const taskData = taskSnap.data() || {};
+      const rawQ = String(taskData['quadrant'] || 'q4') as QuadrantKey;
+      const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+      const detailView = buildEditTaskDetailView(
+        {
+          id: taskSnap.id,
+          title: String(taskData['title'] || ''),
+          quadrant,
+          completed: Boolean(taskData['completed']),
+        },
+        targetPage,
+      );
+
+      await chatRef
+        .update({
+          awaitingEditTaskId: taskSnap.id,
+          awaitingEditChecklistMsgId: messageId || null,
+          awaitingEditChecklistPage: targetPage,
+          awaitingEditPromptMsgId: null,
+          lastEditListMsgId: messageId || null,
+          lastEditListDate: today,
+          lastEditListPage: targetPage,
+          lastEditListMode: 'detail',
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+        .catch(() => {});
+
+      if (messageId) {
+        await telegramApi('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: detailView.text,
+          reply_markup: detailView.reply_markup,
+        }).catch(() => {});
+      }
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+
+    // Fallback when task title is too long for switch_inline_query_current_chat
+    if (data.startsWith('te:tx:')) {
+      const rest = data.slice(6);
+      const sepIdx = rest.indexOf(':');
+      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
+      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
+      const taskSnap = taskId ? await adminDb.collection('tasks').doc(taskId).get() : null;
+
+      if (!taskSnap || !taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
+        await clearPendingEditState(chatRef);
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe.',
+          show_alert: true,
+        }).catch(() => {});
+        if (messageId) {
+          await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+        }
+        return;
+      }
+
+      const currentTitle = String(taskSnap.data()?.['title'] || '');
+      const promptMsg = await telegramApi<{ message_id?: number }>('sendMessage', {
+        chat_id: chatId,
+        text: `✏️ Ese texto es largo para precargarlo. Escribe el nuevo texto para:\n\n${currentTitle}`,
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Cancelar', callback_data: 'tl:edcancel' }]],
+        },
+      });
+      await chatRef
+        .update({
+          awaitingEditTaskId: taskId,
+          awaitingEditChecklistMsgId: messageId || null,
+          awaitingEditChecklistPage: targetPage,
+          awaitingEditPromptMsgId: promptMsg?.message_id || null,
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+        .catch(() => {});
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+
+    // Ask confirmation before deleting task
+    if (data.startsWith('te:da:')) {
+      const rest = data.slice(6);
+      const sepIdx = rest.indexOf(':');
+      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
+      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
+      const taskSnap = taskId ? await adminDb.collection('tasks').doc(taskId).get() : null;
+
+      if (!taskSnap || !taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
+        await clearPendingEditState(chatRef);
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe.',
+          show_alert: true,
+        }).catch(() => {});
+        if (messageId) {
+          await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+        }
+        return;
+      }
+
+      const taskData = taskSnap.data() || {};
+      const rawQ = String(taskData['quadrant'] || 'q4') as QuadrantKey;
+      const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+      const confirmView = buildEditDeleteConfirmView(
+        { id: taskSnap.id, title: String(taskData['title'] || ''), quadrant },
+        targetPage,
+      );
+
+      await clearPendingEditState(chatRef);
+      await chatRef.update({ lastEditListMode: 'confirm' }).catch(() => {});
+
+      if (messageId) {
+        await telegramApi('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: confirmView.text,
+          reply_markup: confirmView.reply_markup,
+        }).catch(() => {});
+      }
+      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return;
+    }
+
+    // Confirmed delete everywhere (Firestore + To Do + silent Telegram refresh, 0 tokens)
+    if (data.startsWith('te:dl:')) {
+      const rest = data.slice(6);
+      const sepIdx = rest.indexOf(':');
+      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
+      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
+      await clearPendingEditState(chatRef);
+
+      if (!taskId) {
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Esta actividad ya no existe.',
+          show_alert: true,
+        }).catch(() => {});
+        return;
+      }
+
+      try {
+        const res = await deleteTaskEverywhere(userId, taskId);
+        if (messageId) {
+          await editEditTasksListMessage(chatId, messageId, userId, today, targetPage);
+        }
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: res.deleted ? '🗑️ Eliminada' : 'Esta actividad ya no existía.',
+        }).catch(() => {});
+      } catch {
+        await telegramApi('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: 'Solo puedes eliminar tus propias actividades.',
+          show_alert: true,
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+    return;
+  }
+
   // Interactive tasks checklist callbacks (0 Gemini, 0 tokens)
   if (isChecklistCallback) {
     const today = getTodayMexicoDate();
@@ -1525,6 +2097,7 @@ async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_quer
     }
 
     if (data === 'tl:open') {
+      await clearPendingEditState(chatRef);
       await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
       await sendTasksChecklistMessage(chatId, userId, today);
       return;
@@ -1571,113 +2144,13 @@ async function handleCallbackQuery(cb: NonNullable<TelegramUpdate['callback_quer
 
     // Cancel edit prompt
     if (data === 'tl:edcancel') {
-      await chatRef.update({
-        awaitingEditTaskId: null,
-        awaitingEditChecklistMsgId: null,
-        awaitingEditChecklistPage: null,
-        awaitingEditPromptMsgId: null,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      await clearPendingEditState(chatRef);
       await telegramApi('answerCallbackQuery', {
         callback_query_id: cb.id,
         text: 'Edición cancelada',
       }).catch(() => {});
       if (messageId) {
         await telegramApi('deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => {});
-      }
-      return;
-    }
-
-    // Request edit for a task in /tareas (0 tokens)
-    if (data.startsWith('tl:ed:')) {
-      const rest = data.slice('tl:ed:'.length);
-      const sepIdx = rest.indexOf(':');
-      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
-      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
-      const taskSnap = taskId ? await adminDb.collection('tasks').doc(taskId).get() : null;
-      if (!taskSnap || !taskSnap.exists || String(taskSnap.data()?.['userId'] || '') !== userId) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: 'Esta actividad ya no existe. Actualizando la lista...',
-          show_alert: true,
-        }).catch(() => {});
-        if (messageId) {
-          await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage);
-        }
-        return;
-      }
-
-      const currentTitle = String(taskSnap.data()?.['title'] || '');
-      const promptMsg = await telegramApi<{ message_id?: number }>('sendMessage', {
-        chat_id: chatId,
-        text: `✏️ Escribe el nuevo texto para:\n"${currentTitle}"`,
-        reply_markup: {
-          inline_keyboard: [[{ text: 'Cancelar', callback_data: 'tl:edcancel' }]],
-        },
-      });
-      await chatRef.update({
-        awaitingEditTaskId: taskId,
-        awaitingEditChecklistMsgId: messageId || null,
-        awaitingEditChecklistPage: targetPage,
-        awaitingEditPromptMsgId: promptMsg?.message_id || null,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-      return;
-    }
-
-    // Ask delete confirmation inline (0 tokens)
-    if (data.startsWith('tl:da:')) {
-      const rest = data.slice('tl:da:'.length);
-      const sepIdx = rest.indexOf(':');
-      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
-      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
-      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-      if (messageId) {
-        await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage, taskId);
-      }
-      return;
-    }
-
-    // Cancel delete confirmation
-    if (data.startsWith('tl:dc:')) {
-      const targetPage = Number.parseInt(data.slice('tl:dc:'.length), 10) || 0;
-      await telegramApi('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-      if (messageId) {
-        await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage, null);
-      }
-      return;
-    }
-
-    // Confirmed delete everywhere (Firestore + To Do + silent Telegram refresh, 0 tokens)
-    if (data.startsWith('tl:dl:')) {
-      const rest = data.slice('tl:dl:'.length);
-      const sepIdx = rest.indexOf(':');
-      const targetPage = sepIdx > 0 ? Number.parseInt(rest.slice(0, sepIdx), 10) || 0 : 0;
-      const taskId = sepIdx > 0 ? rest.slice(sepIdx + 1) : '';
-      if (!taskId) {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: 'Esta actividad ya no existe.',
-          show_alert: true,
-        }).catch(() => {});
-        return;
-      }
-      try {
-        const res = await deleteTaskEverywhere(userId, taskId);
-        if (messageId) {
-          await editTasksChecklistMessage(chatId, messageId, userId, today, targetPage, null);
-        }
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: res.deleted ? '🗑️ Eliminada' : 'Esta actividad ya no existía.',
-        }).catch(() => {});
-      } catch {
-        await telegramApi('answerCallbackQuery', {
-          callback_query_id: cb.id,
-          text: 'Solo puedes eliminar tus propias actividades.',
-          show_alert: true,
-        }).catch(() => {});
       }
       return;
     }
