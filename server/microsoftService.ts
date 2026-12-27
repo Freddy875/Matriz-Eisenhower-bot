@@ -3,6 +3,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from './firebaseAdmin.ts';
 import { encryptSecret, decryptSecret, isEncryptionConfigured } from './crypto.ts';
 import { QUADRANT_ORDER, type QuadrantKey } from '../src/config/tokens.ts';
+import { triggerSilentTelegramRefresh } from './telegramSilentSync.ts';
 
 const MS_AUTHORIZE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize';
 const MS_TOKEN_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
@@ -180,8 +181,12 @@ export async function exchangeMicrosoftCodeAndSave(userId: string, code: string)
 
   await adminDb.collection('users').doc(userId).update({
     msConnected: true,
+    msSyncWarning: null,
     updatedAt: FieldValue.serverTimestamp(),
   });
+
+  // Start Graph change notifications subscription in the background
+  void ensureMicrosoftSubscription(userId, tokenData.access_token).catch(() => {});
 }
 
 async function getValidMicrosoftAccessToken(userId: string): Promise<string> {
@@ -299,11 +304,105 @@ async function ensureEisenhowerTodoList(userId: string, accessToken: string): Pr
   return listId;
 }
 
+function stripTodoUrgentPrefix(rawTitle: string): string {
+  return rawTitle.replace(/^(?:❗\s*)+/u, '').trim();
+}
+
+function getTimestampMillis(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis?: unknown }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (typeof val === 'object' && 'seconds' in val) {
+    return Number((val as { seconds: number }).seconds) * 1000;
+  }
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+function isPublicHttpsAppUrl(): boolean {
+  const appUrl = getAppUrl();
+  if (!appUrl.startsWith('https://')) return false;
+  if (appUrl.includes('localhost') || appUrl.includes('127.0.0.1') || appUrl.includes('ais-dev-')) {
+    return false;
+  }
+  return true;
+}
+
+async function setMsSyncWarning(userId: string, warning: string | null): Promise<void> {
+  try {
+    await adminDb.collection('users').doc(userId).update({
+      msSyncWarning: warning,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } catch {
+    // Do not interrupt sync if warning write fails
+  }
+}
+
+async function recordMsTaskSyncState(params: {
+  taskId: string;
+  userId: string;
+  msTaskId: string;
+  date: string;
+  title: string;
+  completed: boolean;
+  msModifiedMs?: number;
+  pushedNow?: boolean;
+}): Promise<void> {
+  const nowMs = Date.now();
+  await adminDb.collection('msTaskSync').doc(params.taskId).set(
+    {
+      taskId: params.taskId,
+      userId: params.userId,
+      msTaskId: params.msTaskId,
+      date: params.date,
+      lastKnownTitle: stripTodoUrgentPrefix(params.title),
+      lastKnownCompleted: params.completed,
+      lastMsModifiedMs: params.msModifiedMs ?? nowMs,
+      ...(params.pushedNow
+        ? {
+            lastPushedAtMs: nowMs,
+            lastPushedTitle: stripTodoUrgentPrefix(params.title),
+            lastPushedCompleted: params.completed,
+          }
+        : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
+async function removeMicrosoftSubscription(userId: string, accessToken?: string): Promise<void> {
+  const subRef = adminDb.collection('msSubscriptions').doc(userId);
+  const subSnap = await subRef.get();
+  if (!subSnap.exists) return;
+  const subId = String(subSnap.data()?.['subscriptionId'] || '');
+  if (subId && accessToken) {
+    await fetch(`${MS_GRAPH_BASE}/subscriptions/${encodeURIComponent(subId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }).catch(() => {});
+  }
+  await subRef.delete().catch(() => {});
+}
+
 export async function disconnectMicrosoftAccount(userId: string): Promise<void> {
-  await adminDb.collection('msTokens').doc(userId).delete();
+  try {
+    const accessToken = await getValidMicrosoftAccessToken(userId);
+    await removeMicrosoftSubscription(userId, accessToken);
+  } catch {
+    await adminDb.collection('msSubscriptions').doc(userId).delete().catch(() => {});
+  }
+  await adminDb.collection('msTokens').doc(userId).delete().catch(() => {});
+  // Keep user's Matrix tasks intact! Only clear connection flag & warning.
   await adminDb.collection('users').doc(userId).update({
     msConnected: false,
     msAccountEmail: null,
+    msSyncWarning: null,
     updatedAt: FieldValue.serverTimestamp(),
   });
 }
@@ -326,7 +425,7 @@ function buildMsTodoTaskPayload(
   status?: 'completed' | 'notStarted';
 } {
   // Never store ❗ in the app/Firestore; only apply it in Microsoft To Do for urgent tasks
-  const cleanTitle = rawTitle.replace(/^❗\s*/u, '').trim();
+  const cleanTitle = stripTodoUrgentPrefix(rawTitle);
   const isUrgent = quadrant === 'q1' || quadrant === 'q3';
   const isImportant = quadrant === 'q1' || quadrant === 'q2';
 
@@ -341,6 +440,212 @@ function buildMsTodoTaskPayload(
     importance,
     status: completed ? 'completed' : 'notStarted',
   };
+}
+
+export async function ensureMicrosoftSubscription(
+  userId: string,
+  existingAccessToken?: string,
+  existingListId?: string,
+): Promise<{ active: boolean; subscriptionId?: string; skippedReason?: string }> {
+  if (!isMicrosoftConfigured()) {
+    return { active: false, skippedReason: 'not_configured' };
+  }
+  if (!isPublicHttpsAppUrl()) {
+    return { active: false, skippedReason: 'preview_or_non_https' };
+  }
+
+  try {
+    const accessToken = existingAccessToken || (await getValidMicrosoftAccessToken(userId));
+    const listId = existingListId || (await ensureEisenhowerTodoList(userId, accessToken));
+    const subRef = adminDb.collection('msSubscriptions').doc(userId);
+    const subSnap = await subRef.get();
+    const webhookUrl = `${getAppUrl()}/api/ms/webhook`;
+    const nowMs = Date.now();
+    const desiredExpirationIso = new Date(nowMs + 48 * 60 * 60 * 1000).toISOString();
+
+    if (subSnap.exists) {
+      const subData = subSnap.data() || {};
+      const subId = String(subData['subscriptionId'] || '');
+      const expMs = Date.parse(String(subData['expirationDateTime'] || ''));
+      const subListId = String(subData['listId'] || '');
+      const subWebhookUrl = String(subData['notificationUrl'] || '');
+
+      const subChangeType = String(subData['changeType'] || '');
+
+      // Already valid for > 24h on same list, webhook URL, and changeType
+      if (
+        subId &&
+        subListId === listId &&
+        subWebhookUrl === webhookUrl &&
+        subChangeType === 'created,updated,deleted' &&
+        !Number.isNaN(expMs) &&
+        expMs - nowMs > 24 * 60 * 60 * 1000
+      ) {
+        return { active: true, subscriptionId: subId };
+      }
+
+      // Renew existing subscription if same list, webhook URL, and changeType
+      if (
+        subId &&
+        subListId === listId &&
+        subWebhookUrl === webhookUrl &&
+        subChangeType === 'created,updated,deleted'
+      ) {
+        const renewResp = await fetch(`${MS_GRAPH_BASE}/subscriptions/${encodeURIComponent(subId)}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ expirationDateTime: desiredExpirationIso }),
+        });
+        if (renewResp.ok) {
+          const renewed = (await renewResp.json()) as { expirationDateTime?: string };
+          await subRef.update({
+            expirationDateTime: renewed.expirationDateTime || desiredExpirationIso,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return { active: true, subscriptionId: subId };
+        }
+      }
+    }
+
+    // Create a fresh subscription (created,updated,deleted so new To Do tasks also sync silently)
+    const rawClientState = crypto.randomBytes(24).toString('hex');
+    const clientStateHash = sha256Hex(rawClientState);
+
+    const createResp = await fetch(`${MS_GRAPH_BASE}/subscriptions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        changeType: 'created,updated,deleted',
+        notificationUrl: webhookUrl,
+        lifecycleNotificationUrl: webhookUrl,
+        resource: `me/todo/lists/${listId}/tasks`,
+        expirationDateTime: desiredExpirationIso,
+        clientState: rawClientState,
+      }),
+    });
+
+    if (!createResp.ok) {
+      const errText = await createResp.text();
+      console.warn('MS Graph subscription creation failed:', createResp.status, errText.slice(0, 200));
+      return { active: false, skippedReason: `graph_${createResp.status}` };
+    }
+
+    const created = (await createResp.json()) as { id: string; expirationDateTime?: string };
+    await subRef.set({
+      userId,
+      subscriptionId: created.id,
+      listId,
+      notificationUrl: webhookUrl,
+      changeType: 'created,updated,deleted',
+      clientStateHash,
+      expirationDateTime: created.expirationDateTime || desiredExpirationIso,
+      updatedAt: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return { active: true, subscriptionId: created.id };
+  } catch (err) {
+    console.warn('ensureMicrosoftSubscription error:', err instanceof Error ? err.message : err);
+    return { active: false, skippedReason: 'error' };
+  }
+}
+
+export async function renewExpiringMicrosoftSubscriptions(): Promise<{
+  checked: number;
+  renewed: number;
+  failed: number;
+}> {
+  const snap = await adminDb.collection('msSubscriptions').limit(200).get();
+  let checked = 0;
+  let renewed = 0;
+  let failed = 0;
+
+  for (const docSnap of snap.docs) {
+    checked += 1;
+    const data = docSnap.data();
+    const userId = String(data['userId'] || docSnap.id);
+    const expMs = Date.parse(String(data['expirationDateTime'] || ''));
+    if (!Number.isNaN(expMs) && expMs - Date.now() > 24 * 60 * 60 * 1000) {
+      continue;
+    }
+    const res = await ensureMicrosoftSubscription(userId);
+    if (res.active) renewed += 1;
+    else failed += 1;
+  }
+  return { checked, renewed, failed };
+}
+
+export async function handleMicrosoftGraphNotifications(body: unknown): Promise<void> {
+  const payload = body as {
+    value?: Array<{
+      subscriptionId?: string;
+      clientState?: string;
+      changeType?: string;
+      lifecycleEvent?: string;
+    }>;
+  };
+  const items = Array.isArray(payload?.value) ? payload.value : [];
+  if (items.length === 0) return;
+
+  const usersToSync = new Set<string>();
+  const usersToRenew = new Set<string>();
+
+  for (const item of items) {
+    const subId = typeof item.subscriptionId === 'string' ? item.subscriptionId.trim() : '';
+    const clientState = typeof item.clientState === 'string' ? item.clientState : '';
+    if (!subId || !clientState) continue;
+
+    const subSnap = await adminDb
+      .collection('msSubscriptions')
+      .where('subscriptionId', '==', subId)
+      .limit(1)
+      .get();
+    if (subSnap.empty) continue;
+
+    const subData = subSnap.docs[0].data();
+    const expectedHash = String(subData?.['clientStateHash'] || '');
+    const actualHash = sha256Hex(clientState);
+    if (!expectedHash) continue;
+
+    const expectedBuf = Buffer.from(expectedHash, 'utf8');
+    const actualBuf = Buffer.from(actualHash, 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      console.warn('Rejected MS Graph webhook notification due to invalid clientState.');
+      continue;
+    }
+
+    const userId = String(subData?.['userId'] || '');
+    if (!userId) continue;
+
+    if (
+      item.lifecycleEvent === 'reauthorizationRequired' ||
+      item.lifecycleEvent === 'subscriptionRemoved'
+    ) {
+      usersToRenew.add(userId);
+    } else {
+      usersToSync.add(userId);
+    }
+  }
+
+  for (const userId of usersToRenew) {
+    await ensureMicrosoftSubscription(userId).catch(() => {});
+  }
+
+  const todayMx = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+
+  for (const userId of usersToSync) {
+    await syncChangesFromMicrosoft(userId, todayMx).catch(() => {});
+  }
 }
 
 export async function exportTasksToMicrosoftToDo(
@@ -397,6 +702,17 @@ export async function exportTasksToMicrosoftToDo(
       );
 
       if (patchResp.ok) {
+        const updatedRemote = (await patchResp.json()) as { lastModifiedDateTime?: string };
+        await recordMsTaskSyncState({
+          taskId: task.id,
+          userId,
+          msTaskId: task.msTaskId,
+          date,
+          title: task.title,
+          completed: task.completed,
+          msModifiedMs: getTimestampMillis(updatedRemote.lastModifiedDateTime) || Date.now(),
+          pushedNow: true,
+        });
         updatedCount += 1;
         continue;
       }
@@ -408,6 +724,7 @@ export async function exportTasksToMicrosoftToDo(
             msTaskId: '',
             updatedAt: FieldValue.serverTimestamp(),
           });
+          await adminDb.collection('msTaskSync').doc(task.id).delete().catch(() => {});
           continue;
         }
       } else {
@@ -443,13 +760,29 @@ export async function exportTasksToMicrosoftToDo(
       );
     }
 
-    const createdTask = (await createTaskResp.json()) as { id: string };
+    const createdTask = (await createTaskResp.json()) as {
+      id: string;
+      lastModifiedDateTime?: string;
+    };
     await task.ref.update({
       msTaskId: createdTask.id,
       updatedAt: FieldValue.serverTimestamp(),
     });
+    await recordMsTaskSyncState({
+      taskId: task.id,
+      userId,
+      msTaskId: createdTask.id,
+      date,
+      title: task.title,
+      completed: task.completed,
+      msModifiedMs: getTimestampMillis(createdTask.lastModifiedDateTime) || Date.now(),
+      pushedNow: true,
+    });
     exportedCount += 1;
   }
+
+  await setMsSyncWarning(userId, null);
+  await ensureMicrosoftSubscription(userId, accessToken, listId).catch(() => {});
 
   return {
     exportedCount,
@@ -460,20 +793,33 @@ export async function exportTasksToMicrosoftToDo(
   };
 }
 
-export async function syncSingleTaskCompletionToMicrosoft(
+export async function syncSingleTaskToMicrosoft(
   userId: string,
   taskId: string,
-  completed: boolean,
+  overrides?: { title?: string; quadrant?: QuadrantKey; completed?: boolean },
 ): Promise<{ synced: boolean }> {
-  if (!isMicrosoftConfigured()) return { synced: false };
-
   const taskSnap = await adminDb.collection('tasks').doc(taskId).get();
   if (!taskSnap.exists || taskSnap.data()?.['userId'] !== userId) {
     return { synced: false };
   }
 
-  const msTaskId = String(taskSnap.data()?.['msTaskId'] || '');
-  if (!msTaskId) {
+  const taskData = taskSnap.data() || {};
+  const date = String(taskData['date'] || '');
+  const msTaskId = String(taskData['msTaskId'] || '');
+  const cleanTitle = stripTodoUrgentPrefix(
+    overrides?.title !== undefined ? overrides.title : String(taskData['title'] || ''),
+  );
+  const rawQ = (overrides?.quadrant || taskData['quadrant'] || 'q4') as QuadrantKey;
+  const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+  const completed =
+    overrides?.completed !== undefined ? overrides.completed : Boolean(taskData['completed']);
+
+  // Always silently refresh Telegram's latest /tareas & /hoy messages for this date
+  if (date) {
+    await triggerSilentTelegramRefresh(userId, date);
+  }
+
+  if (!isMicrosoftConfigured() || !msTaskId) {
     return { synced: false };
   }
 
@@ -482,121 +828,524 @@ export async function syncSingleTaskCompletionToMicrosoft(
     return { synced: false };
   }
 
-  const accessToken = await getValidMicrosoftAccessToken(userId);
-  const listId = await ensureEisenhowerTodoList(userId, accessToken);
+  try {
+    const accessToken = await getValidMicrosoftAccessToken(userId);
+    const listId = await ensureEisenhowerTodoList(userId, accessToken);
+    const patchPayload = buildMsTodoTaskPayload(cleanTitle, quadrant, completed);
 
-  const patchResp = await fetch(
-    `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(msTaskId)}`,
-    {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
+    const patchResp = await fetch(
+      `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(msTaskId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(patchPayload),
       },
-      body: JSON.stringify({
-        status: completed ? 'completed' : 'notStarted',
-      }),
-    },
-  );
+    );
 
-  if (patchResp.status === 404) {
-    await taskSnap.ref.update({
-      msTaskId: '',
-      updatedAt: FieldValue.serverTimestamp(),
+    if (patchResp.status === 404) {
+      await taskSnap.ref.update({
+        msTaskId: '',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      await adminDb.collection('msTaskSync').doc(taskId).delete().catch(() => {});
+      return { synced: false };
+    }
+
+    if (!patchResp.ok) {
+      const errText = await patchResp.text();
+      await setMsSyncWarning(
+        userId,
+        'No se pudo actualizar una actividad en Microsoft To Do. Revisa tu conexión e intenta de nuevo.',
+      );
+      throw new Error(
+        `No se pudo sincronizar la actividad en Microsoft To Do (${patchResp.status}): ${errText.slice(0, 120)}`,
+      );
+    }
+
+    const updatedRemote = (await patchResp.json()) as { lastModifiedDateTime?: string };
+    await recordMsTaskSyncState({
+      taskId,
+      userId,
+      msTaskId,
+      date,
+      title: cleanTitle,
+      completed,
+      msModifiedMs: getTimestampMillis(updatedRemote.lastModifiedDateTime) || Date.now(),
+      pushedNow: true,
     });
-    return { synced: false };
+    await setMsSyncWarning(userId, null);
+    return { synced: true };
+  } catch (err) {
+    console.warn('syncSingleTaskToMicrosoft error:', err instanceof Error ? err.message : err);
+    throw err;
+  }
+}
+
+export async function syncSingleTaskCompletionToMicrosoft(
+  userId: string,
+  taskId: string,
+  completed: boolean,
+): Promise<{ synced: boolean }> {
+  return syncSingleTaskToMicrosoft(userId, taskId, { completed });
+}
+
+export async function deleteTaskEverywhere(
+  userId: string,
+  taskId: string,
+): Promise<{ deleted: boolean; deletedFromMicrosoft: boolean; date: string }> {
+  const taskRef = adminDb.collection('tasks').doc(taskId);
+  const taskSnap = await taskRef.get();
+  if (!taskSnap.exists) {
+    return { deleted: false, deletedFromMicrosoft: false, date: '' };
+  }
+  const data = taskSnap.data() || {};
+  if (String(data['userId'] || '') !== userId) {
+    throw new Error('No tienes permiso para eliminar esta actividad.');
   }
 
-  if (!patchResp.ok) {
-    const errText = await patchResp.text();
-    throw new Error(`No se pudo sincronizar el estado en Microsoft To Do (${patchResp.status}): ${errText.slice(0, 120)}`);
+  const msTaskId = String(data['msTaskId'] || '');
+  const date = String(data['date'] || '');
+  let deletedFromMicrosoft = false;
+
+  if (msTaskId && isMicrosoftConfigured()) {
+    const tokenSnap = await adminDb.collection('msTokens').doc(userId).get();
+    if (tokenSnap.exists) {
+      try {
+        const accessToken = await getValidMicrosoftAccessToken(userId);
+        const listId = await ensureEisenhowerTodoList(userId, accessToken);
+        const delResp = await fetch(
+          `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(msTaskId)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${accessToken}` },
+          },
+        );
+        if (delResp.ok || delResp.status === 404) {
+          deletedFromMicrosoft = true;
+        } else {
+          await setMsSyncWarning(
+            userId,
+            'No se pudo eliminar una actividad en Microsoft To Do. Revisa tu conexión.',
+          );
+        }
+      } catch {
+        await setMsSyncWarning(
+          userId,
+          'No se pudo conectar con Microsoft To Do para eliminar una actividad.',
+        );
+      }
+    }
   }
 
-  return { synced: true };
+  await taskRef.delete();
+  await adminDb.collection('msTaskSync').doc(taskId).delete().catch(() => {});
+
+  if (date) {
+    await triggerSilentTelegramRefresh(userId, date);
+  }
+
+  return { deleted: true, deletedFromMicrosoft, date };
+}
+
+interface RemoteGraphTask {
+  id: string;
+  title?: string;
+  status?: string;
+  importance?: string;
+  lastModifiedDateTime?: string;
+}
+
+/**
+ * Classifies a Microsoft To Do task from its marks without storing "❗" in Firestore/app/Telegram:
+ * - "❗" + importance "high" (star) => q1 (Urgente e importante)
+ * - No "❗" + importance "high" (star) => q2 (No urgente pero importante)
+ * - "❗" + importance normal => q3 (Urgente, no importante)
+ * - No "❗" + importance normal => q4 (No urgente y no importante)
+ */
+export function classifyFromTodoMarks(
+  rawTitle: string,
+  importance?: string,
+): { title: string; quadrant: QuadrantKey } {
+  const trimmedStart = (rawTitle || '').trimStart();
+  const hasUrgentMark = trimmedStart.startsWith('❗');
+  const isImportant = (importance || '').toLowerCase() === 'high';
+  const title = stripTodoUrgentPrefix(rawTitle).slice(0, 300);
+
+  let quadrant: QuadrantKey = 'q4';
+  if (hasUrgentMark && isImportant) quadrant = 'q1';
+  else if (!hasUrgentMark && isImportant) quadrant = 'q2';
+  else if (hasUrgentMark && !isImportant) quadrant = 'q3';
+
+  return { title, quadrant };
+}
+
+function getMexicoCityTodayIso(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+export async function syncChangesFromMicrosoft(
+  userId: string,
+  date: string,
+): Promise<{
+  synced: boolean;
+  updatedCount: number;
+  deletedCount: number;
+  importedCount: number;
+  pushedCount: number;
+  warning?: string | null;
+}> {
+  if (!isMicrosoftConfigured()) {
+    return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0 };
+  }
+
+  const tokenSnap = await adminDb.collection('msTokens').doc(userId).get();
+  if (!tokenSnap.exists) {
+    // Disconnected: NEVER touch or delete Matrix tasks
+    return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0 };
+  }
+
+  // Load ALL user tasks that already carry an msTaskId (across ALL dates) to prevent duplicate imports
+  const allUserTasksSnap = await adminDb
+    .collection('tasks')
+    .where('userId', '==', userId)
+    .get();
+
+  const allKnownMsTaskIds = new Set<string>();
+  const linkedTasks: Array<{
+    id: string;
+    ref: FirebaseFirestore.DocumentReference;
+    title: string;
+    quadrant: QuadrantKey;
+    completed: boolean;
+    msTaskId: string;
+    updatedAtMs: number;
+  }> = [];
+
+  for (const d of allUserTasksSnap.docs) {
+    const data = d.data();
+    const msTaskId = String(data['msTaskId'] || '');
+    if (!msTaskId) continue;
+    allKnownMsTaskIds.add(msTaskId);
+    if (String(data['date'] || '') === date) {
+      linkedTasks.push({
+        id: d.id,
+        ref: d.ref,
+        title: stripTodoUrgentPrefix(String(data['title'] || '')),
+        quadrant: (data['quadrant'] as QuadrantKey) || 'q4',
+        completed: Boolean(data['completed']),
+        msTaskId,
+        updatedAtMs: getTimestampMillis(data['updatedAt']),
+      });
+    }
+  }
+
+  let accessToken: string;
+  let cachedListId = String(tokenSnap.data()?.['listId'] || '');
+  try {
+    accessToken = await getValidMicrosoftAccessToken(userId);
+  } catch {
+    const warn =
+      'No se pudo conectar con Microsoft To Do. Tus actividades de la matriz están a salvo; vuelve a conectar tu cuenta si persiste.';
+    await setMsSyncWarning(userId, warn);
+    return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+  }
+
+  // SAFETY: Verify the exact cached list still exists BEFORE doing any deletes!
+  if (!cachedListId) {
+    try {
+      cachedListId = await ensureEisenhowerTodoList(userId, accessToken);
+    } catch {
+      const warn = 'No se encontró tu lista "Matriz Eisenhower" en Microsoft To Do. No se borró nada de tu matriz.';
+      await setMsSyncWarning(userId, warn);
+      return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+    }
+  } else {
+    try {
+      const listCheck = await fetch(
+        `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(cachedListId)}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      if (listCheck.status === 404) {
+        const warn =
+          'La lista "Matriz Eisenhower" ya no existe en Microsoft To Do. Por seguridad no se borró ninguna actividad de tu matriz.';
+        await setMsSyncWarning(userId, warn);
+        return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+      }
+      if (!listCheck.ok) {
+        const warn =
+          'No se pudo verificar tu lista en Microsoft To Do. Por seguridad no se borró nada de tu matriz.';
+        await setMsSyncWarning(userId, warn);
+        return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+      }
+    } catch {
+      const warn =
+        'Falló la conexión con Microsoft To Do. Por seguridad no se borró nada de tu matriz.';
+      await setMsSyncWarning(userId, warn);
+      return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+    }
+  }
+
+  // Ensure Graph subscription stays renewed silently (and upgraded to created,updated,deleted)
+  void ensureMicrosoftSubscription(userId, accessToken, cachedListId).catch(() => {});
+
+  const remoteById = new Map<string, RemoteGraphTask>();
+  let nextUrl: string | null =
+    `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(cachedListId)}/tasks?$top=200&$select=id,title,status,importance,lastModifiedDateTime`;
+
+  let pageCount = 0;
+  let fetchedAllPages = true;
+  while (nextUrl && pageCount < 10) {
+    pageCount += 1;
+    let resp: Response;
+    try {
+      resp = await fetch(nextUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    } catch {
+      const warn = 'Falló la conexión al leer Microsoft To Do. No se borró nada de tu matriz.';
+      await setMsSyncWarning(userId, warn);
+      return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+    }
+    if (!resp.ok) {
+      const warn = `Microsoft To Do devolvió error (${resp.status}) al sincronizar. No se borró nada de tu matriz.`;
+      await setMsSyncWarning(userId, warn);
+      return { synced: false, updatedCount: 0, deletedCount: 0, importedCount: 0, pushedCount: 0, warning: warn };
+    }
+    const payload = (await resp.json()) as {
+      value?: RemoteGraphTask[];
+      '@odata.nextLink'?: string;
+    };
+    for (const item of payload.value || []) {
+      if (item.id) {
+        remoteById.set(item.id, item);
+      }
+    }
+    const candidateNext = payload['@odata.nextLink'];
+    if (typeof candidateNext === 'string' && candidateNext.startsWith('https://graph.microsoft.com/')) {
+      nextUrl = candidateNext;
+    } else {
+      nextUrl = null;
+    }
+  }
+  if (nextUrl !== null) {
+    fetchedAllPages = false;
+  }
+
+  // Load sync tracking docs for loop prevention & last-write-wins
+  const syncSnaps = await Promise.all(
+    linkedTasks.map((t) => adminDb.collection('msTaskSync').doc(t.id).get()),
+  );
+  const syncByTaskId = new Map<string, FirebaseFirestore.DocumentData>();
+  syncSnaps.forEach((s) => {
+    if (s.exists) syncByTaskId.set(s.id, s.data() || {});
+  });
+
+  const batch = adminDb.batch();
+  let updatedCount = 0;
+  let deletedCount = 0;
+  let importedCount = 0;
+  let pushedCount = 0;
+
+  // 1. Reconcile already-linked tasks for this date (edits, completions, double-verified deletes)
+  for (const task of linkedTasks) {
+    const remote = remoteById.get(task.msTaskId);
+    const syncState = syncByTaskId.get(task.id) || {};
+
+    if (!remote) {
+      // SAFETY: only delete if we fetched every page AND a direct GET confirms HTTP 404
+      if (!fetchedAllPages) continue;
+      let confirmStatus = 0;
+      try {
+        const directResp = await fetch(
+          `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(cachedListId)}/tasks/${encodeURIComponent(task.msTaskId)}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+        );
+        confirmStatus = directResp.status;
+      } catch {
+        continue;
+      }
+      if (confirmStatus === 404) {
+        batch.delete(task.ref);
+        batch.delete(adminDb.collection('msTaskSync').doc(task.id));
+        deletedCount += 1;
+      }
+      continue;
+    }
+
+    const remoteCleanTitle = stripTodoUrgentPrefix(String(remote.title || ''));
+    const remoteCompleted = remote.status === 'completed';
+    const remoteModifiedMs = getTimestampMillis(remote.lastModifiedDateTime);
+
+    const titleDiffers = Boolean(remoteCleanTitle) && remoteCleanTitle !== task.title;
+    const statusDiffers = remoteCompleted !== task.completed;
+
+    if (!titleDiffers && !statusDiffers) {
+      continue;
+    }
+
+    // Anti-loop echo guard: ignore if this matches our own very recent push
+    const lastPushedAtMs = typeof syncState['lastPushedAtMs'] === 'number' ? syncState['lastPushedAtMs'] : 0;
+    const lastPushedTitle = String(syncState['lastPushedTitle'] || '');
+    const lastPushedCompleted = Boolean(syncState['lastPushedCompleted']);
+    if (
+      remoteCleanTitle === lastPushedTitle &&
+      remoteCompleted === lastPushedCompleted &&
+      Math.abs(Date.now() - lastPushedAtMs) < 10_000
+    ) {
+      continue;
+    }
+
+    // Last-write-wins: compare remote lastModifiedDateTime vs local updatedAt
+    const remoteIsNewer = remoteModifiedMs >= task.updatedAtMs - 1000;
+
+    if (remoteIsNewer) {
+      const updates: Record<string, unknown> = {
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (titleDiffers) {
+        updates['title'] = remoteCleanTitle.slice(0, 300);
+      }
+      if (statusDiffers) {
+        updates['completed'] = remoteCompleted;
+      }
+      batch.update(task.ref, updates);
+      batch.set(
+        adminDb.collection('msTaskSync').doc(task.id),
+        {
+          taskId: task.id,
+          userId,
+          msTaskId: task.msTaskId,
+          date,
+          lastKnownTitle: titleDiffers ? remoteCleanTitle : task.title,
+          lastKnownCompleted: remoteCompleted,
+          lastMsModifiedMs: remoteModifiedMs || Date.now(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      updatedCount += 1;
+    } else {
+      // Local change is newer -> push local state to Microsoft To Do
+      const pushPayload = buildMsTodoTaskPayload(task.title, task.quadrant, task.completed);
+      const pushResp = await fetch(
+        `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(cachedListId)}/tasks/${encodeURIComponent(task.msTaskId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(pushPayload),
+        },
+      ).catch(() => null);
+
+      if (pushResp && pushResp.ok) {
+        const pushedRemote = (await pushResp.json()) as { lastModifiedDateTime?: string };
+        await recordMsTaskSyncState({
+          taskId: task.id,
+          userId,
+          msTaskId: task.msTaskId,
+          date,
+          title: task.title,
+          completed: task.completed,
+          msModifiedMs: getTimestampMillis(pushedRemote.lastModifiedDateTime) || Date.now(),
+          pushedNow: true,
+        });
+        pushedCount += 1;
+      }
+    }
+  }
+
+  if (updatedCount > 0 || deletedCount > 0) {
+    await batch.commit();
+  }
+
+  // 2. Import NEW tasks created directly inside the "Matriz Eisenhower" list in Microsoft To Do
+  // Always placed in today's Matrix without duplicates (atomic check using deterministic doc ID)
+  const todayMx = getMexicoCityTodayIso();
+  let importedForDate = false;
+  for (const remote of remoteById.values()) {
+    if (!remote.id || allKnownMsTaskIds.has(remote.id)) continue;
+
+    const { title, quadrant } = classifyFromTodoMarks(String(remote.title || ''), remote.importance);
+    if (!title) continue;
+
+    const deterministicTaskId = `ms_${sha256Hex(`${userId}:${remote.id}`).slice(0, 24)}`;
+    const taskRef = adminDb.collection('tasks').doc(deterministicTaskId);
+    const syncRef = adminDb.collection('msTaskSync').doc(deterministicTaskId);
+    const completed = remote.status === 'completed';
+    const remoteModifiedMs = getTimestampMillis(remote.lastModifiedDateTime) || Date.now();
+
+    const createdNow = await adminDb.runTransaction(async (tx) => {
+      const existingSnap = await tx.get(taskRef);
+      if (existingSnap.exists) {
+        return false;
+      }
+      tx.set(taskRef, {
+        userId,
+        title,
+        quadrant,
+        date: todayMx,
+        completed,
+        source: 'manual',
+        batchId: '',
+        msTaskId: remote.id,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(syncRef, {
+        taskId: deterministicTaskId,
+        userId,
+        msTaskId: remote.id,
+        date: todayMx,
+        lastKnownTitle: title,
+        lastKnownCompleted: completed,
+        lastMsModifiedMs: remoteModifiedMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return true;
+    });
+
+    if (createdNow) {
+      allKnownMsTaskIds.add(remote.id);
+      importedCount += 1;
+      importedForDate = true;
+    }
+  }
+
+  // Refresh Telegram silently for any affected date (0 tokens, edits existing /tareas & /hoy)
+  if (updatedCount > 0 || deletedCount > 0) {
+    await triggerSilentTelegramRefresh(userId, date);
+  }
+  if (importedForDate && todayMx !== date) {
+    await triggerSilentTelegramRefresh(userId, todayMx);
+  } else if (importedForDate && updatedCount === 0 && deletedCount === 0) {
+    await triggerSilentTelegramRefresh(userId, todayMx);
+  }
+
+  await setMsSyncWarning(userId, null);
+  return { synced: true, updatedCount, deletedCount, importedCount, pushedCount, warning: null };
 }
 
 export async function syncCompletedTasksFromMicrosoft(
   userId: string,
   date: string,
-): Promise<{ synced: boolean; updatedCount: number }> {
-  if (!isMicrosoftConfigured()) return { synced: false, updatedCount: 0 };
-
-  const tokenSnap = await adminDb.collection('msTokens').doc(userId).get();
-  if (!tokenSnap.exists) {
-    return { synced: false, updatedCount: 0 };
-  }
-
-  const tasksSnap = await adminDb
-    .collection('tasks')
-    .where('userId', '==', userId)
-    .where('date', '==', date)
-    .get();
-
-  const linkedTasks = tasksSnap.docs
-    .map((d) => ({
-      ref: d.ref,
-      completed: Boolean(d.data()['completed']),
-      msTaskId: String(d.data()['msTaskId'] || ''),
-    }))
-    .filter((t) => Boolean(t.msTaskId));
-
-  if (linkedTasks.length === 0) {
-    return { synced: true, updatedCount: 0 };
-  }
-
-  const accessToken = await getValidMicrosoftAccessToken(userId);
-  const listId = await ensureEisenhowerTodoList(userId, accessToken);
-
-  const remoteStatusById = new Map<string, string>();
-  let nextUrl: string | null =
-    `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(listId)}/tasks?$top=200&$select=id,status`;
-
-  let pageCount = 0;
-  while (nextUrl && pageCount < 5) {
-    pageCount += 1;
-    const resp = await fetch(nextUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!resp.ok) {
-      return { synced: false, updatedCount: 0 };
-    }
-    const payload = (await resp.json()) as {
-      value?: Array<{ id?: string; status?: string }>;
-      '@odata.nextLink'?: string;
-    };
-    for (const item of payload.value || []) {
-      if (item.id && typeof item.status === 'string') {
-        remoteStatusById.set(item.id, item.status);
-      }
-    }
-    const candidateNext = payload['@odata.nextLink'];
-    nextUrl =
-      typeof candidateNext === 'string' && candidateNext.startsWith('https://graph.microsoft.com/')
-        ? candidateNext
-        : null;
-  }
-
-  const batch = adminDb.batch();
-  let updatedCount = 0;
-
-  for (const task of linkedTasks) {
-    const remoteStatus = remoteStatusById.get(task.msTaskId);
-    if (!remoteStatus) continue;
-    const remoteCompleted = remoteStatus === 'completed';
-    if (remoteCompleted !== task.completed) {
-      batch.update(task.ref, {
-        completed: remoteCompleted,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      updatedCount += 1;
-    }
-  }
-
-  if (updatedCount > 0) {
-    await batch.commit();
-  }
-
-  return { synced: true, updatedCount };
+): Promise<{ synced: boolean; updatedCount: number; deletedCount: number; importedCount: number }> {
+  const res = await syncChangesFromMicrosoft(userId, date);
+  return {
+    synced: res.synced,
+    updatedCount: res.updatedCount,
+    deletedCount: res.deletedCount,
+    importedCount: res.importedCount,
+  };
 }
 
 export function renderMsOAuthCallbackHtml(success: boolean, errorMessage?: string): string {

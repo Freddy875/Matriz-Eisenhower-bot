@@ -80,6 +80,7 @@ interface UserProfileState {
   telegramLinked: boolean;
   telegramUsername: string | null;
   msConnected: boolean;
+  msSyncWarning: string | null;
 }
 
 interface UserNotification {
@@ -242,6 +243,7 @@ export default function App() {
           telegramLinked: false,
           telegramUsername: null,
           msConnected: false,
+          msSyncWarning: null,
         },
       );
     }
@@ -275,6 +277,10 @@ export default function App() {
                 telegramUsername:
                   typeof data['telegramUsername'] === 'string' ? data['telegramUsername'] : null,
                 msConnected: Boolean(data['msConnected']),
+                msSyncWarning:
+                  typeof data['msSyncWarning'] === 'string' && data['msSyncWarning']
+                    ? data['msSyncWarning']
+                    : null,
               }
             : prev,
         );
@@ -510,7 +516,7 @@ export default function App() {
       msSyncInFlightRef.current = true;
       msLastSyncRef.current = { date: selectedDate, at: now };
       try {
-        await apiFetch<{ synced: boolean; updatedCount: number }>('/api/ms/sync-completed', {
+        await apiFetch<{ synced: boolean; updatedCount: number; deletedCount?: number }>('/api/ms/sync', {
           method: 'POST',
           body: JSON.stringify({ date: selectedDate }),
         });
@@ -860,6 +866,7 @@ export default function App() {
             configured={integrations.microsoftConfigured}
             missingSecrets={integrations.microsoftMissingSecrets}
             connected={Boolean(profile?.msConnected)}
+            msSyncWarning={profile?.msSyncWarning || null}
             isAdmin={isAdmin}
             redirectUri={integrations.msRedirectUri}
             selectedDate={selectedDate}

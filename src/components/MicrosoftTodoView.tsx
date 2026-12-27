@@ -6,6 +6,7 @@ interface MicrosoftTodoViewProps {
   configured: boolean;
   missingSecrets: string[];
   connected: boolean;
+  msSyncWarning?: string | null;
   isAdmin: boolean;
   redirectUri: string;
   selectedDate: string;
@@ -20,6 +21,7 @@ export function MicrosoftTodoView({
   configured,
   missingSecrets,
   connected,
+  msSyncWarning = null,
   isAdmin,
   redirectUri,
   selectedDate,
@@ -44,6 +46,13 @@ export function MicrosoftTodoView({
   };
 
   useEffect(() => {
+    if (connected && connecting) {
+      stopPolling();
+      setConnecting(false);
+    }
+  }, [connected, connecting]);
+
+  useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (!popupRef.current || event.source !== popupRef.current) return;
@@ -62,9 +71,19 @@ export function MicrosoftTodoView({
       }
     };
 
+    const handleReturnRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void onRefreshMe();
+      }
+    };
+
     window.addEventListener('message', handleMessage);
+    window.addEventListener('focus', handleReturnRefresh);
+    document.addEventListener('visibilitychange', handleReturnRefresh);
     return () => {
       window.removeEventListener('message', handleMessage);
+      window.removeEventListener('focus', handleReturnRefresh);
+      document.removeEventListener('visibilitychange', handleReturnRefresh);
       stopPolling();
     };
   }, [onRefreshMe]);
@@ -156,6 +175,12 @@ export function MicrosoftTodoView({
               </p>
             </div>
           </div>
+
+          {msSyncWarning && (
+            <div role="alert" className="border-2 border-[#E5172B] bg-[#141414] rounded-[10px] p-[15px] text-[15px] text-white">
+              {msSyncWarning}
+            </div>
+          )}
 
           {oauthError && (
             <div role="alert" className="border-2 border-[#E5172B] bg-black rounded-[10px] p-[15px] text-[16px] text-white">

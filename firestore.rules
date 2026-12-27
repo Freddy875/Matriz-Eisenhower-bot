@@ -195,5 +195,17 @@ service cloud.firestore {
     match /msTokens/{userId} {
       allow read, write: if false;
     }
+
+    match /telegramMiniAppLinks/{token} {
+      allow read, write: if false;
+    }
+
+    match /msSubscriptions/{userId} {
+      allow read, write: if false;
+    }
+
+    match /msTaskSync/{taskId} {
+      allow read, write: if false;
+    }
   }
 }

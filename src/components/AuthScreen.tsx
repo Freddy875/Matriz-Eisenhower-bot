@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -7,23 +7,9 @@ import {
   signInWithPopup,
   updateProfile,
 } from 'firebase/auth';
-import {
-  ArrowLeft,
-  Check,
-  Copy,
-  ExternalLink,
-  KeyRound,
-  LogIn,
-  Mail,
-  UserPlus,
-} from 'lucide-react';
+import { ArrowLeft, KeyRound, LogIn, Mail, UserPlus } from 'lucide-react';
 import { auth, googleProvider } from '../firebase';
 import { BrandLogo } from './BrandLogo';
-import {
-  buildAndroidExternalBrowserUrl,
-  copyCurrentLinkToClipboard,
-  detectInAppBrowser,
-} from '../lib/inAppBrowser';
 
 type AuthMode = 'welcome' | 'register' | 'login' | 'reset';
 
@@ -43,13 +29,13 @@ function mapFirebaseAuthError(err: unknown, isGoogleAttempt = false): string {
     case 'auth/popup-closed-by-user':
       return 'Se cerró la ventana de Google antes de terminar.';
     case 'auth/popup-blocked':
-      return 'Tu navegador bloqueó la ventana de Google. Abre la app en tu navegador o intenta de nuevo.';
+      return 'Tu navegador bloqueó la ventana de Google. Permite ventanas emergentes e intenta de nuevo.';
     case 'auth/cancelled-popup-request':
       return 'Se canceló el inicio de sesión con Google. Intenta de nuevo.';
     case 'auth/operation-not-supported-in-this-environment':
       return 'Este navegador no permite iniciar sesión con Google.';
     case 'auth/unauthorized-domain':
-      return 'No se pudo iniciar sesión con Google desde esta vista.';
+      return 'No se pudo iniciar sesión con Google desde esta dirección.';
     case 'auth/network-request-failed':
       return 'No se pudo conectar con el servidor. Revisa tu conexión e intenta de nuevo.';
     case 'auth/account-exists-with-different-credential':
@@ -60,13 +46,12 @@ function mapFirebaseAuthError(err: unknown, isGoogleAttempt = false): string {
       return 'Demasiados intentos. Espera unos minutos e intenta de nuevo.';
     default:
       return isGoogleAttempt
-        ? 'No se pudo iniciar sesión con Google en este navegador.'
+        ? 'No se pudo iniciar sesión con Google. Intenta de nuevo.'
         : 'No se pudo completar el inicio de sesión. Intenta de nuevo.';
   }
 }
 
 export function AuthScreen() {
-  const browserInfo = useMemo(() => detectInAppBrowser(), []);
   const [mode, setMode] = useState<AuthMode>('welcome');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -74,49 +59,16 @@ export function AuthScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [emailAlreadyInUse, setEmailAlreadyInUse] = useState(false);
-  const [googleFailed, setGoogleFailed] = useState(false);
-  const [showIosOpenHint, setShowIosOpenHint] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
-
-  const handleOpenInBrowser = () => {
-    const currentUrl = window.location.href;
-    if (browserInfo.isAndroid) {
-      const intentUrl = buildAndroidExternalBrowserUrl(currentUrl);
-      if (intentUrl) {
-        window.location.href = intentUrl;
-        return;
-      }
-    }
-
-    if (browserInfo.isIOS) {
-      setShowIosOpenHint(true);
-      return;
-    }
-
-    setShowIosOpenHint(true);
-  };
-
-  const handleCopyCurrentLink = async () => {
-    const ok = await copyCurrentLinkToClipboard(window.location.href);
-    if (ok) {
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2500);
-    } else {
-      setError('No se pudo copiar el enlace automáticamente. Cópialo desde la barra de dirección.');
-    }
-  };
 
   const handleGoogleSignIn = async () => {
     setError(null);
     setEmailAlreadyInUse(false);
-    setGoogleFailed(false);
     setInfo(null);
     setLoading(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setGoogleFailed(true);
       setError(mapFirebaseAuthError(err, true));
     } finally {
       setLoading(false);
@@ -127,7 +79,6 @@ export function AuthScreen() {
     e.preventDefault();
     setError(null);
     setEmailAlreadyInUse(false);
-    setGoogleFailed(false);
     setInfo(null);
     if (!email.trim() || password.length < 8) {
       setError('Ingresa tu correo y una contraseña de al menos 8 caracteres.');
@@ -154,7 +105,6 @@ export function AuthScreen() {
   const handleEmailLogin = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
-    setGoogleFailed(false);
     setInfo(null);
     setLoading(true);
     try {
@@ -169,7 +119,6 @@ export function AuthScreen() {
   const handleResetPassword = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
-    setGoogleFailed(false);
     setInfo(null);
     if (!email.trim()) {
       setError('Escribe tu correo para enviarte el enlace de recuperación.');
@@ -190,61 +139,15 @@ export function AuthScreen() {
     setMode(next);
     setError(null);
     setEmailAlreadyInUse(false);
-    setGoogleFailed(false);
     setInfo(null);
   };
 
-  const currentHref = typeof window !== 'undefined' ? window.location.href : '/';
-
-  const renderBrowserFallbackPanel = () => (
-    <div className="border-2 border-[#E5172B] bg-black rounded-[12px] p-[18px] flex flex-col gap-[12px]">
-      <p className="text-[16px] text-white font-bold">
-        Para entrar con Google, abre la app en tu navegador
-      </p>
-      {(showIosOpenHint || (browserInfo.isInAppBrowser && browserInfo.isIOS)) && (
-        <p className="text-[15px] text-white/90">
-          Toca el menú de Telegram y elige Abrir en el navegador
-        </p>
-      )}
-      <div className="flex flex-col sm:flex-row gap-[10px]">
-        {browserInfo.isAndroid || browserInfo.isIOS ? (
-          <button
-            type="button"
-            onClick={handleOpenInBrowser}
-            className="eisenhower-btn flex-1 px-[15px] py-[10px] flex items-center justify-center gap-[8px]"
-          >
-            <ExternalLink size={18} strokeWidth={2} />
-            <span>Abrir en el navegador</span>
-          </button>
-        ) : (
-          <a
-            href={currentHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="eisenhower-btn flex-1 px-[15px] py-[10px] flex items-center justify-center gap-[8px] no-underline"
-          >
-            <ExternalLink size={18} strokeWidth={2} />
-            <span>Abrir en el navegador</span>
-          </a>
-        )}
-        <button
-          type="button"
-          onClick={() => void handleCopyCurrentLink()}
-          className="eisenhower-btn-outline flex-1 px-[15px] py-[10px] flex items-center justify-center gap-[8px]"
-        >
-          {copiedLink ? <Check size={18} strokeWidth={2} /> : <Copy size={18} strokeWidth={2} />}
-          <span>{copiedLink ? 'Enlace copiado' : 'Copiar enlace'}</span>
-        </button>
-      </div>
-    </div>
-  );
-
   return (
     <main className="min-h-screen bg-black text-white flex items-center justify-center p-[20px]">
-      <section className="eisenhower-featured w-full max-w-[480px] p-[35px] flex flex-col gap-[25px]">
+      <section className="eisenhower-featured w-full max-w-[480px] p-[28px] sm:p-[35px] flex flex-col gap-[25px]">
         <div className="flex flex-col items-center text-center gap-[15px]">
           <BrandLogo size={76} />
-          <h1 className="text-[40px] font-bold leading-tight text-[#E5172B]">
+          <h1 className="text-[36px] sm:text-[40px] font-bold leading-tight text-[#E5172B]">
             Matriz Eisenhower
           </h1>
           <p className="text-[16px] text-white">
@@ -268,22 +171,18 @@ export function AuthScreen() {
                   <LogIn size={18} strokeWidth={2} />
                   <span>Iniciar sesión</span>
                 </button>
-                {!browserInfo.isInAppBrowser && (
-                  <button
-                    type="button"
-                    onClick={() => void handleGoogleSignIn()}
-                    disabled={loading}
-                    className="eisenhower-btn-outline flex-1 px-[14px] flex items-center justify-center gap-[8px]"
-                  >
-                    <span>Continuar con Google</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignIn()}
+                  disabled={loading}
+                  className="eisenhower-btn-outline flex-1 px-[14px] flex items-center justify-center gap-[8px]"
+                >
+                  <span>Continuar con Google</span>
+                </button>
               </div>
             )}
           </div>
         )}
-
-        {googleFailed && !browserInfo.isInAppBrowser && renderBrowserFallbackPanel()}
 
         {info && (
           <div
@@ -296,20 +195,16 @@ export function AuthScreen() {
 
         {mode === 'welcome' && (
           <div className="flex flex-col gap-[15px]">
-            {browserInfo.isInAppBrowser ? (
-              renderBrowserFallbackPanel()
-            ) : (
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={loading}
-                aria-label="Iniciar sesión con Google"
-                className="eisenhower-btn w-full px-[20px] py-[12px] flex items-center justify-center gap-[15px]"
-              >
-                <LogIn size={20} strokeWidth={2} />
-                <span>{loading ? 'Abriendo Google...' : 'Iniciar sesión con Google'}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void handleGoogleSignIn()}
+              disabled={loading}
+              aria-label="Iniciar sesión con Google"
+              className="eisenhower-btn w-full px-[20px] py-[12px] flex items-center justify-center gap-[15px]"
+            >
+              <LogIn size={20} strokeWidth={2} />
+              <span>{loading ? 'Abriendo Google...' : 'Iniciar sesión con Google'}</span>
+            </button>
 
             <button
               type="button"

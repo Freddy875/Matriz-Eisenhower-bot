@@ -30,16 +30,20 @@ import {
   MS_STATE_COOKIE_NAME,
   consumeMicrosoftState,
   createMicrosoftAuthUrl,
+  deleteTaskEverywhere,
   disconnectMicrosoftAccount,
   exchangeMicrosoftCodeAndSave,
   exportTasksToMicrosoftToDo,
   getAppUrl,
   getMicrosoftMissingSecrets,
   getMsRedirectUri,
+  handleMicrosoftGraphNotifications,
   isMicrosoftConfigured,
   renderMsOAuthCallbackHtml,
-  syncCompletedTasksFromMicrosoft,
+  renewExpiringMicrosoftSubscriptions,
+  syncChangesFromMicrosoft,
   syncSingleTaskCompletionToMicrosoft,
+  syncSingleTaskToMicrosoft,
 } from './server/microsoftService.ts';
 import {
   DEFAULT_TELEGRAM_BOT_USERNAME,
@@ -51,6 +55,7 @@ import {
   isTelegramConfigured,
   notifyUserTelegram,
   processTelegramUpdate,
+  refreshLatestTelegramMessagesForUser,
   saveFeedbackServer,
   undoMessageBatchServer,
   unlinkTelegramAccount,
@@ -115,6 +120,7 @@ app.get('/api/me', requireFirebaseAuth, async (req: AuthenticatedRequest, res) =
         telegramLinked: Boolean(profile['telegramLinked']),
         telegramUsername: profile['telegramUsername'] || null,
         msConnected: Boolean(profile['msConnected']),
+        msSyncWarning: typeof profile['msSyncWarning'] === 'string' && profile['msSyncWarning'] ? profile['msSyncWarning'] : null,
       },
       tokens,
       integrations: {
@@ -166,7 +172,26 @@ app.post('/api/chat/transcribe', requireFirebaseAuth, async (req: AuthenticatedR
       });
       return;
     }
-    const transcript = await transcribeAudioWithGemini(audioBase64, mimeType || 'audio/webm');
+    // Pass the user's own recent/today activity names so Gemini spells them accurately
+    const knownTerms: string[] = [];
+    try {
+      const recentSnap = await adminDb
+        .collection('tasks')
+        .where('userId', '==', req.user!.uid)
+        .limit(80)
+        .get();
+      for (const d of recentSnap.docs) {
+        const title = String(d.data()['title'] || '').trim();
+        if (title) knownTerms.push(title);
+      }
+    } catch {
+      // Optional context; never block transcription
+    }
+    const transcript = await transcribeAudioWithGemini(
+      audioBase64,
+      mimeType || 'audio/webm',
+      knownTerms,
+    );
     res.json({ transcript });
   } catch (err) {
     handleRouteError(res, err, 'No se pudo transcribir el dictado.');
@@ -254,12 +279,15 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
       .map((q) => `${QUADRANT_META[q].title}: ${byQ[q].join('; ')}`)
       .join('\n');
 
+    const knownTerms = Array.from(existingTaskById.values()).map((t) => t.title).filter(Boolean);
+
     // 3. Call Gemini (image is processed in memory and NEVER stored)
     const result = await classifyActivities({
       text: text?.trim(),
       imageBase64: mode === 'image' ? imageBase64 : undefined,
       imageMimeType: mode === 'image' ? imageMimeType : undefined,
       existingTasksSummary: existingSummary,
+      knownTerms,
     });
 
     // 4. Save new tasks and mark any mentioned completed tasks (strictly verified owner)
@@ -305,6 +333,11 @@ app.post('/api/chat/classify', requireFirebaseAuth, async (req: AuthenticatedReq
           syncSingleTaskCompletionToMicrosoft(uid, taskId, true).catch(() => {}),
         ),
       );
+    }
+
+    // Silently refresh Telegram's latest /tareas & /hoy messages if tasks changed
+    if (result.activities.length > 0 || appliedCompletedIds.length > 0) {
+      void refreshLatestTelegramMessagesForUser(uid, targetDate).catch(() => {});
     }
 
     // 5. Deduct tokens AFTER Gemini succeeds
@@ -438,6 +471,10 @@ app.post('/api/chat/rewrite', requireFirebaseAuth, async (req: AuthenticatedRequ
       await writeBatch.commit();
     }
 
+    if (targetDate) {
+      void refreshLatestTelegramMessagesForUser(uid, targetDate).catch(() => {});
+    }
+
     const { snapshot, usageLine } = await deductTokensAfterSuccess(uid, 'rewrite');
     const summaryText = formatClassifiedSummaryText(result.activities);
     const fullBody = summaryText ? `${result.reply}\n\n${summaryText}` : result.reply;
@@ -479,6 +516,11 @@ app.post('/api/chat/undo', requireFirebaseAuth, async (req: AuthenticatedRequest
       return;
     }
     const undoneCount = await undoMessageBatchServer(req.user!.uid, messageId);
+    const msgSnap = await adminDb.collection('messages').doc(messageId).get();
+    const targetDate = String(msgSnap.data()?.['date'] || '');
+    if (targetDate) {
+      void refreshLatestTelegramMessagesForUser(req.user!.uid, targetDate).catch(() => {});
+    }
     res.json({ ok: true, undoneCount });
   } catch (err) {
     handleRouteError(res, err, 'No se pudo deshacer el cambio.');
@@ -670,6 +712,51 @@ app.post('/api/ms/export', requireFirebaseAuth, async (req: AuthenticatedRequest
   }
 });
 
+// Sync single task title / quadrant / completion status to Microsoft To Do + silent Telegram refresh (0 tokens)
+app.post('/api/ms/tasks/:taskId/sync', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const taskId = req.params['taskId'];
+    const { title, quadrant, completed } = req.body as {
+      title?: string;
+      quadrant?: string;
+      completed?: boolean;
+    };
+    if (!taskId) {
+      res.status(400).json({ error: 'Falta el identificador de la actividad.' });
+      return;
+    }
+    const overrides: { title?: string; quadrant?: QuadrantKey; completed?: boolean } = {};
+    if (typeof title === 'string') {
+      overrides.title = title.trim().slice(0, 300);
+    }
+    if (typeof quadrant === 'string' && QUADRANT_ORDER.includes(quadrant as QuadrantKey)) {
+      overrides.quadrant = quadrant as QuadrantKey;
+    }
+    if (typeof completed === 'boolean') {
+      overrides.completed = completed;
+    }
+    const result = await syncSingleTaskToMicrosoft(req.user!.uid, taskId, overrides);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err, 'No se pudo sincronizar la actividad en Microsoft To Do.');
+  }
+});
+
+// Delete task from Microsoft To Do + Firestore + silent Telegram refresh (0 tokens)
+app.delete('/api/ms/tasks/:taskId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const taskId = req.params['taskId'];
+    if (!taskId) {
+      res.status(400).json({ error: 'Falta el identificador de la actividad.' });
+      return;
+    }
+    const result = await deleteTaskEverywhere(req.user!.uid, taskId);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err, 'No se pudo eliminar la actividad.');
+  }
+});
+
 // Sync single task completion status to Microsoft To Do (0 tokens)
 app.post('/api/ms/tasks/:taskId/status', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
   try {
@@ -686,10 +773,10 @@ app.post('/api/ms/tasks/:taskId/status', requireFirebaseAuth, async (req: Authen
   }
 });
 
-// Pull completed tasks from Microsoft To Do / Windows Clock into Matrix (0 tokens)
-app.post('/api/ms/sync-completed', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+// Full 3-way pull sync (title edits, completions, verified deletes) from Microsoft To Do (0 tokens)
+const handleMsPullSync = async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { date } = req.body as { date?: string };
+    const { date } = (req.body || {}) as { date?: string };
     const targetDate =
       typeof date === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date)
         ? date
@@ -700,11 +787,63 @@ app.post('/api/ms/sync-completed', requireFirebaseAuth, async (req: Authenticate
             day: '2-digit',
           }).format(new Date());
 
-    const result = await syncCompletedTasksFromMicrosoft(req.user!.uid, targetDate);
+    const result = await syncChangesFromMicrosoft(req.user!.uid, targetDate);
     res.json(result);
   } catch (err) {
-    handleRouteError(res, err, 'No se pudo revisar el estado en Microsoft To Do.');
+    handleRouteError(res, err, 'No se pudo revisar los cambios en Microsoft To Do.');
   }
+};
+
+app.post('/api/ms/sync', requireFirebaseAuth, handleMsPullSync);
+app.post('/api/ms/sync-completed', requireFirebaseAuth, handleMsPullSync);
+
+// Microsoft Graph change notifications webhook (validation handshake + clientState verification)
+app.post('/api/ms/webhook', async (req: Request, res: Response) => {
+  const validationToken = req.query['validationToken'];
+  if (typeof validationToken === 'string' && validationToken.length > 0) {
+    res.status(200).type('text/plain').send(validationToken);
+    return;
+  }
+
+  try {
+    await handleMicrosoftGraphNotifications(req.body);
+  } catch (err) {
+    console.error('Microsoft Graph webhook processing error:', err);
+  }
+  res.status(202).json({ ok: true });
+});
+
+// Renew expiring Microsoft Graph subscriptions (Cloud Scheduler via CRON_SECRET or verified admin)
+app.post('/api/ms/subscriptions/renew', async (req: Request, res: Response) => {
+  const configuredSecret = process.env['CRON_SECRET']?.trim();
+  const headerSecret = typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
+
+  if (configuredSecret && headerSecret) {
+    const a = Buffer.from(configuredSecret, 'utf8');
+    const b = Buffer.from(headerSecret, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      try {
+        const result = await renewExpiringMicrosoftSubscriptions();
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'No se pudieron renovar las suscripciones de Microsoft.');
+      }
+      return;
+    }
+    res.status(401).json({ error: 'CRON_SECRET inválido.' });
+    return;
+  }
+
+  await requireFirebaseAuth(req as AuthenticatedRequest, res, async () => {
+    await requireAdmin(req as AuthenticatedRequest, res, async () => {
+      try {
+        const result = await renewExpiringMicrosoftSubscriptions();
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'No se pudieron renovar las suscripciones de Microsoft.');
+      }
+    });
+  });
 });
 
 // ==========================================

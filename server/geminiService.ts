@@ -150,13 +150,74 @@ function sanitizeClassificationResult(rawText: string | undefined): Classificati
   };
 }
 
+const KNOWN_BRAND_AND_COURSE_TERMS = [
+  'LinkedIn',
+  'Platzi',
+  'Udemy',
+  'Crehana',
+  'Duolingo',
+  'Coursera',
+  'Domestika',
+  'Power Automate',
+  'Power BI',
+  'Bootstrap',
+  'Tailwind CSS',
+  'Microsoft To Do',
+  'Microsoft Teams',
+  'Google Meet',
+  'Notion',
+  'Trello',
+  'Asana',
+  'Slack',
+  'Zoom',
+  'Excel',
+  'Word',
+  'PowerPoint',
+  'Outlook',
+  'GitHub',
+  'Figma',
+  'Canva',
+  'React',
+  'TypeScript',
+  'JavaScript',
+  'Python',
+  'ChatGPT',
+  'Gemini',
+  'WhatsApp',
+  'Telegram',
+  'Instagram',
+  'YouTube',
+  'Spotify',
+  'Netflix',
+];
+
 export async function transcribeAudioWithGemini(
   base64Audio: string,
   mimeType: string,
+  userKnownTerms?: string[],
 ): Promise<string> {
   if (!isGeminiConfigured()) {
     throw new Error('Falta configurar GEMINI_API_KEY en el servidor.');
   }
+
+  const cleanUserTerms = (userKnownTerms || [])
+    .map((t) => t.replace(/\s+/g, ' ').trim())
+    .filter((t) => t.length >= 2 && t.length <= 120)
+    .slice(0, 30);
+
+  const userVocabLine =
+    cleanUserTerms.length > 0
+      ? `\nNombres y actividades existentes del usuario (úsalos solo si coinciden con lo que se escucha): ${cleanUserTerms.join('; ')}.`
+      : '';
+
+  const prompt = [
+    'Transcribe este audio en español de México con precisión. Devuelve únicamente la transcripción, sin explicaciones ni comillas.',
+    `Escribe correctamente los nombres conocidos de marcas, apps y cursos cuando coincidan con lo que se dice en el audio, por ejemplo: ${KNOWN_BRAND_AND_COURSE_TERMS.join(', ')}.`,
+    'Si no estás seguro de un nombre o palabra, deja fielmente lo que se escuchó; nunca inventes palabras ni cambies el sentido.',
+    userVocabLine,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const interaction = await audioAi.interactions.create({
     model: 'gemini-3.5-transcribe',
@@ -168,7 +229,7 @@ export async function transcribeAudioWithGemini(
       },
       {
         type: 'text',
-        text: 'Transcribe este audio en español de México con precisión. Devuelve únicamente la transcripción.',
+        text: prompt,
       },
     ],
     store: false,
@@ -188,6 +249,7 @@ export async function classifyActivities(params: {
   audioBase64?: string;
   audioMimeType?: string;
   existingTasksSummary?: string;
+  knownTerms?: string[];
   isRewrite?: boolean;
 }): Promise<ClassificationResult> {
   if (!isGeminiConfigured()) {
@@ -197,7 +259,11 @@ export async function classifyActivities(params: {
   let effectiveText = (params.text || '').trim();
 
   if (params.audioBase64 && params.audioMimeType && !effectiveText) {
-    effectiveText = await transcribeAudioWithGemini(params.audioBase64, params.audioMimeType);
+    effectiveText = await transcribeAudioWithGemini(
+      params.audioBase64,
+      params.audioMimeType,
+      params.knownTerms,
+    );
   }
 
   const contextNote = params.existingTasksSummary

@@ -26,6 +26,16 @@ import { compressImageToDataUrl } from '../lib/imageCompression';
 import { formatResetTime } from '../lib/dates';
 import type { TokenSnapshot } from '../config/tokens';
 
+function isVoiceDictationSupported(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return false;
+  }
+  const hasGetUserMedia =
+    Boolean(navigator.mediaDevices) && typeof navigator.mediaDevices.getUserMedia === 'function';
+  const hasMediaRecorder = typeof window.MediaRecorder !== 'undefined';
+  return hasGetUserMedia && hasMediaRecorder;
+}
+
 export interface ChatMessageItem {
   id: string;
   role: 'user' | 'assistant';
@@ -116,6 +126,7 @@ export function ChatBubble({
   // Voice dictation state
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [micUnavailable, setMicUnavailable] = useState(() => !isVoiceDictationSupported());
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const discardRecordingRef = useRef(false);
@@ -226,8 +237,9 @@ export function ChatBubble({
   // --- Dictation (Microphone -> Check to finish & review / X to cancel) ---
   const startDictation = async () => {
     setChatError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setChatError('Tu navegador no permite usar el micrófono.');
+    if (!isVoiceDictationSupported()) {
+      setMicUnavailable(true);
+      setChatError('Para dictar, manda un audio al bot.');
       return;
     }
     try {
@@ -263,8 +275,19 @@ export function ChatBubble({
       mediaRecorderRef.current = recorder;
       recorder.start();
       setRecording(true);
-    } catch {
-      setChatError('No se pudo activar el micrófono. Verifica el permiso en tu navegador.');
+    } catch (err) {
+      const errName = (err as { name?: string })?.name || '';
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'NotFoundError' ||
+        errName === 'NotSupportedError' ||
+        errName === 'SecurityError'
+      ) {
+        setMicUnavailable(true);
+        setChatError('Para dictar, manda un audio al bot.');
+      } else {
+        setChatError('No se pudo activar el micrófono. Verifica el permiso en tu navegador.');
+      }
     }
   };
 
@@ -880,15 +903,17 @@ export function ChatBubble({
             aria-label="Subir imagen con actividades"
           />
 
-          <button
-            type="button"
-            onClick={() => void startDictation()}
-            disabled={recording || transcribing || sending || !geminiConfigured}
-            aria-label="Dictar actividades con micrófono"
-            className="eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
-          >
-            <Mic size={20} strokeWidth={2} />
-          </button>
+          {!micUnavailable && (
+            <button
+              type="button"
+              onClick={() => void startDictation()}
+              disabled={recording || transcribing || sending || !geminiConfigured}
+              aria-label="Dictar actividades con micrófono"
+              className="eisenhower-btn-outline px-[10px] flex items-center justify-center shrink-0"
+            >
+              <Mic size={20} strokeWidth={2} />
+            </button>
+          )}
 
           <button
             type="button"
@@ -934,6 +959,11 @@ export function ChatBubble({
             <Send size={20} strokeWidth={2} />
           </button>
         </div>
+        {micUnavailable && (
+          <p className="text-[13px] text-white/80">
+            Para dictar, manda un audio al bot
+          </p>
+        )}
       </form>
     </section>
   );

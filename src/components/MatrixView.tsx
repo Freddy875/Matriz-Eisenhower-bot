@@ -91,14 +91,12 @@ export function MatrixView({
         completed: nextCompleted,
         updatedAt: serverTimestamp(),
       });
-      if (msConnected && task.msTaskId) {
-        void apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}/status`, {
-          method: 'POST',
-          body: JSON.stringify({ completed: nextCompleted }),
-        }).catch(() => {
-          // Keep local completion responsive even if Microsoft sync fails temporarily
-        });
-      }
+      void apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}/sync`, {
+        method: 'POST',
+        body: JSON.stringify({ completed: nextCompleted }),
+      }).catch(() => {
+        // Keep local completion responsive even if Microsoft/Telegram sync fails temporarily
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
     } finally {
@@ -119,6 +117,12 @@ export function MatrixView({
         updatedAt: serverTimestamp(),
       });
       setEditingId(null);
+      void apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}/sync`, {
+        method: 'POST',
+        body: JSON.stringify({ title: clean }),
+      }).catch(() => {
+        // Non-blocking background sync
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
     } finally {
@@ -138,6 +142,12 @@ export function MatrixView({
         updatedAt: serverTimestamp(),
       });
       setMovingId(null);
+      void apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}/sync`, {
+        method: 'POST',
+        body: JSON.stringify({ quadrant: nextQuadrant }),
+      }).catch(() => {
+        // Non-blocking background sync
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`);
     } finally {
@@ -148,9 +158,15 @@ export function MatrixView({
   const handleDeleteTask = async (task: MatrixTask) => {
     setBusyTaskId(task.id);
     try {
-      await deleteDoc(doc(db, 'tasks', task.id));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `tasks/${task.id}`);
+      await apiFetch(`/api/ms/tasks/${encodeURIComponent(task.id)}`, {
+        method: 'DELETE',
+      });
+    } catch {
+      try {
+        await deleteDoc(doc(db, 'tasks', task.id));
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, `tasks/${task.id}`);
+      }
     } finally {
       setBusyTaskId(null);
     }
