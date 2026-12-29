@@ -4,6 +4,18 @@ import { adminDb } from './firebaseAdmin.ts';
 import { encryptSecret, decryptSecret, isEncryptionConfigured } from './crypto.ts';
 import { QUADRANT_ORDER, type QuadrantKey } from '../src/config/tokens.ts';
 import { triggerSilentTelegramRefresh } from './telegramSilentSync.ts';
+import {
+  buildMsTodoTaskPayload,
+  buildMsTodoTaskTitle,
+  classifyFromTodoMarks,
+  isRemoteEchoOfOwnPush,
+  reconcileLinkedTodoTask,
+  stripTodoTitlePrefixes,
+  type MsTodoTaskPayload,
+  type StoredMsTaskSyncState,
+} from './microsoftTodoFormat.ts';
+
+export { classifyFromTodoMarks };
 
 const MS_AUTHORIZE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize';
 const MS_TOKEN_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
@@ -304,10 +316,6 @@ async function ensureEisenhowerTodoList(userId: string, accessToken: string): Pr
   return listId;
 }
 
-function stripTodoUrgentPrefix(rawTitle: string): string {
-  return rawTitle.replace(/^(?:❗\s*)+/u, '').trim();
-}
-
 function getTimestampMillis(val: unknown): number {
   if (!val) return 0;
   if (typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis?: unknown }).toMillis === 'function') {
@@ -349,25 +357,34 @@ async function recordMsTaskSyncState(params: {
   msTaskId: string;
   date: string;
   title: string;
+  quadrant: QuadrantKey;
   completed: boolean;
+  remoteTitle?: string;
   msModifiedMs?: number;
   pushedNow?: boolean;
 }): Promise<void> {
   const nowMs = Date.now();
+  const cleanTitle = stripTodoTitlePrefixes(params.title);
+  const resolvedRemoteTitle = params.remoteTitle ?? buildMsTodoTaskTitle(cleanTitle, params.quadrant);
+  const resolvedMsModifiedMs = params.msModifiedMs ?? nowMs;
   await adminDb.collection('msTaskSync').doc(params.taskId).set(
     {
       taskId: params.taskId,
       userId: params.userId,
       msTaskId: params.msTaskId,
       date: params.date,
-      lastKnownTitle: stripTodoUrgentPrefix(params.title),
+      lastKnownTitle: cleanTitle,
+      lastKnownQuadrant: params.quadrant,
       lastKnownCompleted: params.completed,
-      lastMsModifiedMs: params.msModifiedMs ?? nowMs,
+      lastMsModifiedMs: resolvedMsModifiedMs,
       ...(params.pushedNow
         ? {
             lastPushedAtMs: nowMs,
-            lastPushedTitle: stripTodoUrgentPrefix(params.title),
+            lastPushedMsModifiedMs: params.msModifiedMs ?? 0,
+            lastPushedTitle: cleanTitle,
+            lastPushedQuadrant: params.quadrant,
             lastPushedCompleted: params.completed,
+            lastPushedRemoteTitle: resolvedRemoteTitle,
           }
         : {}),
       updatedAt: FieldValue.serverTimestamp(),
@@ -413,33 +430,6 @@ export interface MsExportResult {
   skippedCount: number;
   totalPending: number;
   listName: string;
-}
-
-function buildMsTodoTaskPayload(
-  rawTitle: string,
-  quadrant: QuadrantKey,
-  completed?: boolean,
-): {
-  title: string;
-  importance: 'high' | 'normal';
-  status?: 'completed' | 'notStarted';
-} {
-  // Never store ❗ in the app/Firestore; only apply it in Microsoft To Do for urgent tasks
-  const cleanTitle = stripTodoUrgentPrefix(rawTitle);
-  const isUrgent = quadrant === 'q1' || quadrant === 'q3';
-  const isImportant = quadrant === 'q1' || quadrant === 'q2';
-
-  const title = isUrgent ? `❗ ${cleanTitle}` : cleanTitle;
-  const importance: 'high' | 'normal' = isImportant ? 'high' : 'normal';
-
-  if (completed === undefined) {
-    return { title, importance };
-  }
-  return {
-    title,
-    importance,
-    status: completed ? 'completed' : 'notStarted',
-  };
 }
 
 export async function ensureMicrosoftSubscription(
@@ -709,7 +699,9 @@ export async function exportTasksToMicrosoftToDo(
           msTaskId: task.msTaskId,
           date,
           title: task.title,
+          quadrant: task.quadrant,
           completed: task.completed,
+          remoteTitle: patchPayload.title,
           msModifiedMs: getTimestampMillis(updatedRemote.lastModifiedDateTime) || Date.now(),
           pushedNow: true,
         });
@@ -774,7 +766,9 @@ export async function exportTasksToMicrosoftToDo(
       msTaskId: createdTask.id,
       date,
       title: task.title,
+      quadrant: task.quadrant,
       completed: task.completed,
+      remoteTitle: createPayload.title,
       msModifiedMs: getTimestampMillis(createdTask.lastModifiedDateTime) || Date.now(),
       pushedNow: true,
     });
@@ -806,7 +800,7 @@ export async function syncSingleTaskToMicrosoft(
   const taskData = taskSnap.data() || {};
   const date = String(taskData['date'] || '');
   const msTaskId = String(taskData['msTaskId'] || '');
-  const cleanTitle = stripTodoUrgentPrefix(
+  const cleanTitle = stripTodoTitlePrefixes(
     overrides?.title !== undefined ? overrides.title : String(taskData['title'] || ''),
   );
   const rawQ = (overrides?.quadrant || taskData['quadrant'] || 'q4') as QuadrantKey;
@@ -872,7 +866,9 @@ export async function syncSingleTaskToMicrosoft(
       msTaskId,
       date,
       title: cleanTitle,
+      quadrant,
       completed,
+      remoteTitle: patchPayload.title,
       msModifiedMs: getTimestampMillis(updatedRemote.lastModifiedDateTime) || Date.now(),
       pushedNow: true,
     });
@@ -958,28 +954,32 @@ interface RemoteGraphTask {
   lastModifiedDateTime?: string;
 }
 
-/**
- * Classifies a Microsoft To Do task from its marks without storing "❗" in Firestore/app/Telegram:
- * - "❗" + importance "high" (star) => q1 (Urgente e importante)
- * - No "❗" + importance "high" (star) => q2 (No urgente pero importante)
- * - "❗" + importance normal => q3 (Urgente, no importante)
- * - No "❗" + importance normal => q4 (No urgente y no importante)
- */
-export function classifyFromTodoMarks(
-  rawTitle: string,
-  importance?: string,
-): { title: string; quadrant: QuadrantKey } {
-  const trimmedStart = (rawTitle || '').trimStart();
-  const hasUrgentMark = trimmedStart.startsWith('❗');
-  const isImportant = (importance || '').toLowerCase() === 'high';
-  const title = stripTodoUrgentPrefix(rawTitle).slice(0, 300);
+async function patchMicrosoftTodoTaskSilent(
+  accessToken: string,
+  listId: string,
+  msTaskId: string,
+  payload: MsTodoTaskPayload,
+): Promise<{ ok: boolean; msModifiedMs?: number }> {
+  const resp = await fetch(
+    `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(msTaskId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    },
+  ).catch(() => null);
 
-  let quadrant: QuadrantKey = 'q4';
-  if (hasUrgentMark && isImportant) quadrant = 'q1';
-  else if (!hasUrgentMark && isImportant) quadrant = 'q2';
-  else if (hasUrgentMark && !isImportant) quadrant = 'q3';
-
-  return { title, quadrant };
+  if (!resp || !resp.ok) {
+    return { ok: false };
+  }
+  const updated = (await resp.json().catch(() => ({}))) as { lastModifiedDateTime?: string };
+  return {
+    ok: true,
+    msModifiedMs: getTimestampMillis(updated.lastModifiedDateTime) || Date.now(),
+  };
 }
 
 function getMexicoCityTodayIso(): string {
@@ -1026,7 +1026,15 @@ export async function syncChangesFromMicrosoft(
     quadrant: QuadrantKey;
     completed: boolean;
     msTaskId: string;
+    date: string;
     updatedAtMs: number;
+  }> = [];
+  const otherPendingLinkedTasks: Array<{
+    id: string;
+    title: string;
+    quadrant: QuadrantKey;
+    msTaskId: string;
+    date: string;
   }> = [];
 
   for (const d of allUserTasksSnap.docs) {
@@ -1034,15 +1042,29 @@ export async function syncChangesFromMicrosoft(
     const msTaskId = String(data['msTaskId'] || '');
     if (!msTaskId) continue;
     allKnownMsTaskIds.add(msTaskId);
-    if (String(data['date'] || '') === date) {
+    const taskDate = String(data['date'] || '');
+    const rawQ = String(data['quadrant'] || 'q4') as QuadrantKey;
+    const quadrant: QuadrantKey = QUADRANT_ORDER.includes(rawQ) ? rawQ : 'q4';
+    const cleanTitle = stripTodoTitlePrefixes(String(data['title'] || ''));
+    const completed = Boolean(data['completed']);
+    if (taskDate === date) {
       linkedTasks.push({
         id: d.id,
         ref: d.ref,
-        title: stripTodoUrgentPrefix(String(data['title'] || '')),
-        quadrant: (data['quadrant'] as QuadrantKey) || 'q4',
-        completed: Boolean(data['completed']),
+        title: cleanTitle,
+        quadrant,
+        completed,
         msTaskId,
+        date: taskDate,
         updatedAtMs: getTimestampMillis(data['updatedAt']),
+      });
+    } else if (!completed && cleanTitle) {
+      otherPendingLinkedTasks.push({
+        id: d.id,
+        title: cleanTitle,
+        quadrant,
+        msTaskId,
+        date: taskDate,
       });
     }
   }
@@ -1153,11 +1175,40 @@ export async function syncChangesFromMicrosoft(
   let deletedCount = 0;
   let importedCount = 0;
   let pushedCount = 0;
+  const nowMs = Date.now();
 
-  // 1. Reconcile already-linked tasks for this date (edits, completions, double-verified deletes)
+  const pendingRemotePatches: Array<{
+    taskId: string;
+    msTaskId: string;
+    date: string;
+    title: string;
+    quadrant: QuadrantKey;
+    completed: boolean;
+    payload: MsTodoTaskPayload;
+    countsAsPush: boolean;
+  }> = [];
+
+  // 1. Reconcile already-linked tasks for this date (edits, marks -> quadrant, completions, circle backfill, double-verified deletes)
   for (const task of linkedTasks) {
     const remote = remoteById.get(task.msTaskId);
-    const syncState = syncByTaskId.get(task.id) || {};
+    const rawSyncState = syncByTaskId.get(task.id) || {};
+    const syncState: StoredMsTaskSyncState = {
+      lastPushedAtMs: typeof rawSyncState['lastPushedAtMs'] === 'number' ? rawSyncState['lastPushedAtMs'] : undefined,
+      lastPushedMsModifiedMs:
+        typeof rawSyncState['lastPushedMsModifiedMs'] === 'number'
+          ? rawSyncState['lastPushedMsModifiedMs']
+          : undefined,
+      lastPushedTitle: typeof rawSyncState['lastPushedTitle'] === 'string' ? rawSyncState['lastPushedTitle'] : undefined,
+      lastPushedQuadrant: QUADRANT_ORDER.includes(rawSyncState['lastPushedQuadrant'] as QuadrantKey)
+        ? (rawSyncState['lastPushedQuadrant'] as QuadrantKey)
+        : undefined,
+      lastPushedCompleted:
+        typeof rawSyncState['lastPushedCompleted'] === 'boolean' ? rawSyncState['lastPushedCompleted'] : undefined,
+      lastPushedRemoteTitle:
+        typeof rawSyncState['lastPushedRemoteTitle'] === 'string'
+          ? rawSyncState['lastPushedRemoteTitle']
+          : undefined,
+    };
 
     if (!remote) {
       // SAFETY: only delete if we fetched every page AND a direct GET confirms HTTP 404
@@ -1180,41 +1231,40 @@ export async function syncChangesFromMicrosoft(
       continue;
     }
 
-    const remoteCleanTitle = stripTodoUrgentPrefix(String(remote.title || ''));
-    const remoteCompleted = remote.status === 'completed';
     const remoteModifiedMs = getTimestampMillis(remote.lastModifiedDateTime);
+    const action = reconcileLinkedTodoTask(
+      {
+        title: task.title,
+        quadrant: task.quadrant,
+        completed: task.completed,
+        updatedAtMs: task.updatedAtMs,
+      },
+      {
+        rawTitle: String(remote.title || ''),
+        importance: remote.importance,
+        completed: remote.status === 'completed',
+        modifiedMs: remoteModifiedMs,
+      },
+      syncState,
+      nowMs,
+    );
 
-    const titleDiffers = Boolean(remoteCleanTitle) && remoteCleanTitle !== task.title;
-    const statusDiffers = remoteCompleted !== task.completed;
-
-    if (!titleDiffers && !statusDiffers) {
+    if (action.kind === 'noop') {
       continue;
     }
 
-    // Anti-loop echo guard: ignore if this matches our own very recent push
-    const lastPushedAtMs = typeof syncState['lastPushedAtMs'] === 'number' ? syncState['lastPushedAtMs'] : 0;
-    const lastPushedTitle = String(syncState['lastPushedTitle'] || '');
-    const lastPushedCompleted = Boolean(syncState['lastPushedCompleted']);
-    if (
-      remoteCleanTitle === lastPushedTitle &&
-      remoteCompleted === lastPushedCompleted &&
-      Math.abs(Date.now() - lastPushedAtMs) < 10_000
-    ) {
-      continue;
-    }
-
-    // Last-write-wins: compare remote lastModifiedDateTime vs local updatedAt
-    const remoteIsNewer = remoteModifiedMs >= task.updatedAtMs - 1000;
-
-    if (remoteIsNewer) {
+    if (action.kind === 'pull_from_remote') {
       const updates: Record<string, unknown> = {
         updatedAt: FieldValue.serverTimestamp(),
       };
-      if (titleDiffers) {
-        updates['title'] = remoteCleanTitle.slice(0, 300);
+      if (action.titleChanged) {
+        updates['title'] = action.nextTitle.slice(0, 300);
       }
-      if (statusDiffers) {
-        updates['completed'] = remoteCompleted;
+      if (action.quadrantChanged) {
+        updates['quadrant'] = action.nextQuadrant;
+      }
+      if (action.completedChanged) {
+        updates['completed'] = action.nextCompleted;
       }
       batch.update(task.ref, updates);
       batch.set(
@@ -1224,48 +1274,157 @@ export async function syncChangesFromMicrosoft(
           userId,
           msTaskId: task.msTaskId,
           date,
-          lastKnownTitle: titleDiffers ? remoteCleanTitle : task.title,
-          lastKnownCompleted: remoteCompleted,
-          lastMsModifiedMs: remoteModifiedMs || Date.now(),
+          lastKnownTitle: action.nextTitle,
+          lastKnownQuadrant: action.nextQuadrant,
+          lastKnownCompleted: action.nextCompleted,
+          lastMsModifiedMs: remoteModifiedMs || nowMs,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
       updatedCount += 1;
-    } else {
-      // Local change is newer -> push local state to Microsoft To Do
-      const pushPayload = buildMsTodoTaskPayload(task.title, task.quadrant, task.completed);
-      const pushResp = await fetch(
-        `${MS_GRAPH_BASE}/me/todo/lists/${encodeURIComponent(cachedListId)}/tasks/${encodeURIComponent(task.msTaskId)}`,
-        {
-          method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(pushPayload),
-        },
-      ).catch(() => null);
 
-      if (pushResp && pushResp.ok) {
-        const pushedRemote = (await pushResp.json()) as { lastModifiedDateTime?: string };
-        await recordMsTaskSyncState({
+      if (action.normalizeRemotePayload) {
+        pendingRemotePatches.push({
           taskId: task.id,
-          userId,
           msTaskId: task.msTaskId,
           date,
-          title: task.title,
-          completed: task.completed,
-          msModifiedMs: getTimestampMillis(pushedRemote.lastModifiedDateTime) || Date.now(),
-          pushedNow: true,
+          title: action.nextTitle,
+          quadrant: action.nextQuadrant,
+          completed: action.nextCompleted,
+          payload: action.normalizeRemotePayload,
+          countsAsPush: false,
         });
+      }
+      continue;
+    }
+
+    if (action.kind === 'push_local_to_remote') {
+      pendingRemotePatches.push({
+        taskId: task.id,
+        msTaskId: task.msTaskId,
+        date,
+        title: task.title,
+        quadrant: task.quadrant,
+        completed: task.completed,
+        payload: action.payload,
+        countsAsPush: true,
+      });
+      continue;
+    }
+
+    if (action.kind === 'normalize_remote_title_only') {
+      // Do NOT touch Firestore task doc; only add/fix the quadrant circle in To Do
+      pendingRemotePatches.push({
+        taskId: task.id,
+        msTaskId: task.msTaskId,
+        date,
+        title: task.title,
+        quadrant: task.quadrant,
+        completed: task.completed,
+        payload: action.payload,
+        countsAsPush: false,
+      });
+    }
+  }
+
+  // Commit Firestore changes BEFORE pushing circle normalizations so lastPushedAtMs >= updatedAtMs
+  if (updatedCount > 0 || deletedCount > 0) {
+    await batch.commit();
+  }
+
+  for (const job of pendingRemotePatches) {
+    const patchRes = await patchMicrosoftTodoTaskSilent(
+      accessToken,
+      cachedListId,
+      job.msTaskId,
+      job.payload,
+    );
+    if (patchRes.ok) {
+      await recordMsTaskSyncState({
+        taskId: job.taskId,
+        userId,
+        msTaskId: job.msTaskId,
+        date: job.date,
+        title: job.title,
+        quadrant: job.quadrant,
+        completed: job.completed,
+        remoteTitle: job.payload.title,
+        msModifiedMs: patchRes.msModifiedMs,
+        pushedNow: true,
+      });
+      if (job.countsAsPush) {
         pushedCount += 1;
       }
     }
   }
 
-  if (updatedCount > 0 || deletedCount > 0) {
-    await batch.commit();
+  // 1b. Silently add missing quadrant circles to pending tasks already in To Do from other dates (no duplicates, no Firestore edits)
+  for (const task of otherPendingLinkedTasks) {
+    const remote = remoteById.get(task.msTaskId);
+    if (!remote || remote.status === 'completed') continue;
+
+    const remoteRawTrimmed = String(remote.title || '').trim();
+    const expectedRemote = buildMsTodoTaskTitle(task.title, task.quadrant);
+    if (remoteRawTrimmed === expectedRemote) continue;
+
+    const parsed = classifyFromTodoMarks(remoteRawTrimmed, remote.importance);
+    if (parsed.title !== task.title || parsed.quadrant !== task.quadrant) {
+      continue;
+    }
+
+    const syncSnap = await adminDb.collection('msTaskSync').doc(task.id).get();
+    const rawSync = syncSnap.exists ? syncSnap.data() || {} : {};
+    const syncState: StoredMsTaskSyncState = {
+      lastPushedAtMs: typeof rawSync['lastPushedAtMs'] === 'number' ? rawSync['lastPushedAtMs'] : undefined,
+      lastPushedMsModifiedMs:
+        typeof rawSync['lastPushedMsModifiedMs'] === 'number'
+          ? rawSync['lastPushedMsModifiedMs']
+          : undefined,
+      lastPushedQuadrant: QUADRANT_ORDER.includes(rawSync['lastPushedQuadrant'] as QuadrantKey)
+        ? (rawSync['lastPushedQuadrant'] as QuadrantKey)
+        : undefined,
+      lastPushedCompleted:
+        typeof rawSync['lastPushedCompleted'] === 'boolean' ? rawSync['lastPushedCompleted'] : undefined,
+      lastPushedRemoteTitle:
+        typeof rawSync['lastPushedRemoteTitle'] === 'string' ? rawSync['lastPushedRemoteTitle'] : undefined,
+    };
+
+    const remoteModifiedMs = getTimestampMillis(remote.lastModifiedDateTime);
+    if (
+      isRemoteEchoOfOwnPush(
+        remoteRawTrimmed,
+        parsed.quadrant,
+        false,
+        remoteModifiedMs,
+        syncState,
+        nowMs,
+      )
+    ) {
+      continue;
+    }
+
+    const payload = buildMsTodoTaskPayload(task.title, task.quadrant, false);
+    const patchRes = await patchMicrosoftTodoTaskSilent(
+      accessToken,
+      cachedListId,
+      task.msTaskId,
+      payload,
+    );
+    if (patchRes.ok) {
+      await recordMsTaskSyncState({
+        taskId: task.id,
+        userId,
+        msTaskId: task.msTaskId,
+        date: task.date,
+        title: task.title,
+        quadrant: task.quadrant,
+        completed: false,
+        remoteTitle: payload.title,
+        msModifiedMs: patchRes.msModifiedMs,
+        pushedNow: true,
+      });
+    }
   }
 
   // 2. Import NEW tasks created directly inside the "Matriz Eisenhower" list in Microsoft To Do
@@ -1275,7 +1434,8 @@ export async function syncChangesFromMicrosoft(
   for (const remote of remoteById.values()) {
     if (!remote.id || allKnownMsTaskIds.has(remote.id)) continue;
 
-    const { title, quadrant } = classifyFromTodoMarks(String(remote.title || ''), remote.importance);
+    const remoteRawTrimmed = String(remote.title || '').trim();
+    const { title, quadrant } = classifyFromTodoMarks(remoteRawTrimmed, remote.importance);
     if (!title) continue;
 
     const deterministicTaskId = `ms_${sha256Hex(`${userId}:${remote.id}`).slice(0, 24)}`;
@@ -1307,6 +1467,7 @@ export async function syncChangesFromMicrosoft(
         msTaskId: remote.id,
         date: todayMx,
         lastKnownTitle: title,
+        lastKnownQuadrant: quadrant,
         lastKnownCompleted: completed,
         lastMsModifiedMs: remoteModifiedMs,
         updatedAt: FieldValue.serverTimestamp(),
@@ -1318,6 +1479,32 @@ export async function syncChangesFromMicrosoft(
       allKnownMsTaskIds.add(remote.id);
       importedCount += 1;
       importedForDate = true;
+
+      // Silently add the matching quadrant circle to the newly created task in To Do
+      const expectedRemoteTitle = buildMsTodoTaskTitle(title, quadrant);
+      if (!completed && remoteRawTrimmed !== expectedRemoteTitle) {
+        const circlePayload = buildMsTodoTaskPayload(title, quadrant, completed);
+        const patchRes = await patchMicrosoftTodoTaskSilent(
+          accessToken,
+          cachedListId,
+          remote.id,
+          circlePayload,
+        );
+        if (patchRes.ok) {
+          await recordMsTaskSyncState({
+            taskId: deterministicTaskId,
+            userId,
+            msTaskId: remote.id,
+            date: todayMx,
+            title,
+            quadrant,
+            completed,
+            remoteTitle: circlePayload.title,
+            msModifiedMs: patchRes.msModifiedMs,
+            pushedNow: true,
+          });
+        }
+      }
     }
   }
 
